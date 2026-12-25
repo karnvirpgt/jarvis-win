@@ -424,3 +424,98 @@ Both IDs are MME. Do not switch them to WASAPI.
 ## 4. Next brick
 
 Brick 7 is Persistent Local Memory. Do not start it until the owner asks. Do not add SQLite, background coding workers, a wake word, or a Windows Registry auto-start in Brick 6. The live tray, reconnect, standby, and hotkey test is still the owner's.
+
+---
+
+# Handover — Brick 7 Persistent Local Memory
+
+`brick7_memory.py` is on disk (260 lines). `launch_jarvis.bat` starts it. `brick1_brain.py`, `brick2_audio.py`, `brick3_voice.py`, `brick4_jarvis.py`, `brick5a_power.py`, `brick5b_tray.py`, and `brick6_resilient.py` were not edited. `requirements.txt` was not changed. No new packages. `--check-only` passed on 2026-12-26 with exit code 0. The owner asked to commit this checkpoint. The live restart test is still the owner's.
+
+## 1. Daily launch
+
+Double-click `C:\jarvis-win\launch_jarvis.bat`, or run it from a console. It changes to `C:\jarvis-win` and starts `.\.venv\Scripts\python.exe .\brick7_memory.py`. `brick6_resilient.py` stays on disk. Leave the console open. The window pauses only when Python exits with an error.
+
+Same command from any console:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick7_memory.py
+```
+
+Daily start does not run the safety self-check. It does not send a file to the Recycle Bin. The first real launch creates `C:\jarvis-win\memory\`. `--check-only` does not create that folder.
+
+Full Brick 7, Brick 6, Brick 5B, and Brick 5A checks, then the tray:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick7_memory.py --check
+```
+
+Those same checks, then exit 0. No Live socket and no tray:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick7_memory.py --check-only
+```
+
+Ctrl+Shift+Space still pauses or resumes the mic. Esc twice within 450 ms still stops speech and a running PowerShell child. Quit from the tray menu **Exit J.A.R.V.I.S.**
+
+## 2. Models, memory, and what the check proved
+
+Same voice and brain locks as Brick 6. `--check-only` on 2026-12-26 ran Brick 7, then Brick 6, then Brick 5B, then Brick 5A, and exited 0.
+
+- Python: 3.15.2, existing `.venv` only
+- sqlite3: 3.53.4, built in, FTS5 on (`ENABLE_FTS5`)
+- google-genai: 3.12.0
+- anthropic: 2.25.0
+- pystray: 0.19.5
+- pillow: 13.0.0
+- pynput: 1.8.2
+- `GEMINI_VOICE_MODEL=models/gemini-4-live`
+- Live socket: `v1beta`
+- `CLAUDE_BRAIN_MODEL=claude-sonnet-5-6`
+
+Memory folder: `C:\jarvis-win\memory\`
+Database: `C:\jarvis-win\memory\jarvis_memory.db`
+Readable mirror: `C:\jarvis-win\memory\MEMORY.md`
+
+`.gitignore` ignores `memory/`. This command prints `memory/jarvis_memory.db`:
+
+```powershell
+git check-ignore memory/jarvis_memory.db
+```
+
+The database uses WAL mode and UTF-8. A thread lock guards it. Rows store `id`, `key`, `category`, `fact`, `created_at`, and `updated_at`. Category is `preference`, `project`, `hardware`, `personal`, or `general`. The FTS5 table `memories_fts` stays synced and indexes `key`, `category`, and `fact`. Search quotes each word, so punctuation or quotes do not throw a SQLite syntax error. If a future Python build has no FTS5, search uses SQL LIKE. This PC uses FTS5.
+
+Claude tools, all Tier 1: `remember_fact`, `recall_memory`, `forget_memory`. `remember_fact` upserts one fact and rewrites `MEMORY.md`. `recall_memory` searches, or lists the newest when the query is empty or `all`. `forget_memory` deletes one exact key, or the single search hit. If several rows match, it lists the keys and does not delete them. Anything that looks like an API key, token, password, or private key is refused with `BLOCKED_SECRET: Never store API keys or passwords in memory.`
+
+Claude's static system text stays in system block 1 with `cache_control: {"type": "ephemeral"}`. That block tells Claude when to remember, recall, and forget, and never to store secrets. Each `Brain.ask` adds a second system block with no cache marker. That block is the newest 15 memories, capped at 1200 characters, so the first block can stay cached and the first turn after a restart still sees the facts. Gemini's persona sends yaad rakhna, remember, what do you remember, and forget through `consult_brain`.
+
+The check used `tempfile.mkdtemp()` and did not create `C:\jarvis-win\memory\`. It proved the FTS5 table, an upsert, a punctuation search, `MEMORY.md`, a close and reopen on the same temp database, an exact delete, a multi-match refusal, rejection of `sk-ant-12345`, `AIzaSyTestKey`, and `password=123`, the gitignore rule, and a 9-item tray menu that includes **Open Memory File (MEMORY.md)**.
+
+Mic queue stays 25. Claude still runs through `asyncio.to_thread()`. Echo-guard cooldown stays 350 ms. Double-Esc stays 450 ms. Hotkey debounce stays 400 ms. Reconnect, muted standby, and `wake.clear()` stay in `brick6_resilient.py`.
+
+## 3. Tray and locked hardware
+
+Tray menu:
+
+- Status label (read-only)
+- Toggle Voice (Ctrl+Shift+Space)
+- Audio Mode: Speakers (Half-Duplex)
+- Audio Mode: Headphones (Full-Duplex)
+- Reconnect Voice Now
+- Kill / Stop Speech (Double-Esc)
+- Open C:\jarvis-win Folder
+- Open Memory File (MEMORY.md) — writes a header file if `MEMORY.md` is missing, then opens it
+- Exit J.A.R.V.I.S.
+
+```
+MIC_DEVICE_ID=1
+SPEAKER_DEVICE_ID=4
+SPEAKER_ECHO_GUARD=true
+```
+
+Both IDs are MME. Do not switch them to WASAPI.
+
+## 4. Next brick
+
+Brick 8 is Async Background Coding Workers. Do not start it until the owner asks. Do not add a wake word, a cloud vector database, or a Windows Registry auto-start in Brick 7.
+
+The live test is still the owner's. Say a fact and ask J.A.R.V.I.S. to remember it. Quit. Start the launcher again, or restart the PC, and ask what it remembers on the first turn.
