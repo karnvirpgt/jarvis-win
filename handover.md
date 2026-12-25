@@ -37,4 +37,60 @@ A second check ran through `brick1_brain.py`: a PC-stats question called `get_pc
 
 ## 4. Next brick
 
-Build only Brick 2: `brick2_audio.py`. No AI. Record 4 seconds from the default microphone with `sounddevice` and `soundfile`, save the wav, play it back on the default speaker, and write the working device IDs and sample rates down. Do not add a tray icon, hotkey, or Gemini client yet. Do not modify `brick1_brain.py`.
+Brick 2 script is written. Run it and fill the device IDs below before anyone starts Brick 3. Do not modify `brick1_brain.py`.
+
+---
+
+# Handover — Brick 2 Audio Loopback
+
+Script is on disk. Device IDs are not locked yet. The owner must run the script, speak during the 4 seconds, and hear the playback plus the short beep.
+
+## 1. PowerShell command
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\Activate.ps1; python .\brick2_audio.py
+```
+
+Same virtual environment if `Activate.ps1` is blocked:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick2_audio.py
+```
+
+Press Enter at each device prompt to use the Windows default. Speak during the recording. Answer `y` if that output is headphones, `n` if it is speakers.
+
+## 2. Verified package versions
+
+Checked in `.venv` on 2026-12-25:
+
+- Python: 3.15.2 (same venv as Brick 1)
+- sounddevice: 0.5.6
+- soundfile: 0.14.0
+- numpy: 2.5.5
+- PortAudio: V19.7.0-devel, revision unknown (`sounddevice.get_portaudio_version()`)
+- Host APIs that opened: MME, Windows DirectSound, Windows WASAPI, Windows WDM-KS
+
+Library check only, on the Windows default pair: input settings 16000 Hz mono int16 passed, and output settings 16000 Hz and 24000 Hz mono int16 passed. WASAPI copies of the same headphones rejected 16000 Hz and 24000 Hz (`Invalid sample rate`). Use the device ID the script marks DEFAULT, unless a later run prints a traceback for that ID.
+
+## 3. Device IDs — fill these after you hear yourself
+
+One unattended run on 2026-12-25 used Enter/Enter (Windows defaults) and answered headphones. Playback and the 24 kHz beep finished with no error. Peak volume was 3 / 32767, so the mic is not verified. Speak on the next run, or pick another input ID if the peak stays near 0.
+
+Windows defaults from that run (not locked):
+
+- Input: ID 1, Microphone (USB Condenser Micro, MME
+- Output: ID 4, Headphones (Fenda F7700X), MME
+
+Verified lines (leave blank until you hear your own voice):
+
+```
+MIC_DEVICE_ID=
+SPEAKER_DEVICE_ID=
+SPEAKER_ECHO_GUARD=
+```
+
+`SPEAKER_ECHO_GUARD=true` for speakers. `SPEAKER_ECHO_GUARD=false` for headphones.
+
+## 4. Next brick
+
+After the IDs above are filled, build only Brick 3: `brick3_voice.py`. No system tray, hotkey, or change to `brick1_brain.py`.
