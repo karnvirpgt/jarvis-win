@@ -271,3 +271,71 @@ Both IDs are MME. Do not switch them to WASAPI.
 ## 4. Next brick
 
 Brick 5B is the system tray, wake word, and global activation hotkey. Do not start Brick 5B until the owner asks. Do not commit Brick 5A until the spoken test is done.
+
+---
+
+# Handover — Brick 5B Tray and Hotkey
+
+`brick5b_tray.py` is on disk (217 lines). `brick1_brain.py`, `brick2_audio.py`, `brick3_voice.py`, `brick4_jarvis.py`, and `brick5a_power.py` were not edited. Local self-check passed on 2026-12-26. The owner asked to commit and push the same day. The live tray, hotkey, and audio-mode test is still the owner's to run.
+
+## 1. PowerShell command
+
+There is no Enter or H prompt. The starting mode is `SPEAKER_ECHO_GUARD` in `.env`. Startup runs the Brick 5B icon check, then the Brick 5A safety check (short pause: one temp file goes to the Recycle Bin, and a hidden PowerShell sleep is killed). The tray icon shows up after that. Leave this PowerShell window open so the log lines stay visible.
+
+Ctrl+Shift+Space pauses or resumes the mic. The Live session stays connected. Esc twice within 450 ms still stops speech and a running PowerShell child, then returns to listening. Quit from the tray menu **Exit J.A.R.V.I.S.**
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\Activate.ps1; python .\brick5b_tray.py
+```
+
+Same virtual environment if `Activate.ps1` is blocked:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick5b_tray.py
+```
+
+## 2. Packages, models, and what the self-check proved
+
+Installed in `.venv` on 2026-12-26 with `pip install --only-binary=:all:`. pip fetched wheels. It did not compile anything.
+
+- Python: 3.15.2
+- pystray: 0.19.5 (`pystray-0.19.5-py2.py3-none-any.whl`)
+- pillow: 13.0.0 (`pillow-13.0.0-cp315-cp315-win_amd64.whl`)
+- pynput: 1.8.2 (already installed, reused; six 1.17.0 came with it)
+- google-genai: 3.12.0
+- anthropic: 2.25.0
+- `GEMINI_VOICE_MODEL=models/gemini-4-live`
+- Live socket: `v1beta`
+- `CLAUDE_BRAIN_MODEL=claude-sonnet-5-6`
+
+`_self_check()` proved three different 64×64 icons (teal, amber, red), the hotkey string `<ctrl>+<shift>+<space>`, a 7-item menu whose status row is disabled, and checked state for Speakers versus Headphones. It flipped `Gate.enabled` on the same Gate object, paused and resumed the mic, accepted a press only after the 400 ms debounce, turned the color red when the kill generation moved, and a second shutdown left the gate closed with an empty speaker buffer. That check does not open the Live socket. `brick5a_power._self_check()` then passed in the same process.
+
+Mic queue stays 25. Claude still runs through `asyncio.to_thread()`. Echo-guard cooldown stays 350 ms. The Windows tray pump is `Icon.run()` on the main thread. The Live socket runs on a worker thread named `jarvis-voice`.
+
+## 3. Tray controls and locked hardware
+
+Icon color: teal while starting or listening, amber while speaking or a tool call is busy, red while the mic is paused, while exiting, or for one second after Double-Esc.
+
+Tray menu:
+
+- Status label (read-only)
+- Toggle Voice (Ctrl+Shift+Space)
+- Audio Mode: Speakers (Half-Duplex) — checked while the echo guard is on
+- Audio Mode: Headphones (Full-Duplex) — checked while barge-in is on
+- Kill / Stop Speech (Double-Esc)
+- Open C:\jarvis-win Folder
+- Exit J.A.R.V.I.S. — stops audio, kills a PowerShell child, and removes the tray icon
+
+A mode click writes `b5.HOST.gate.enabled` in memory and leaves the Live session connected. The next launch reads `SPEAKER_ECHO_GUARD` from `.env` again. This brick does not write `.env`.
+
+```
+MIC_DEVICE_ID=1
+SPEAKER_DEVICE_ID=4
+SPEAKER_ECHO_GUARD=true
+```
+
+Both IDs are MME. Do not switch them to WASAPI.
+
+## 4. Phase 1
+
+Phase 1 core is complete: cognitive brain, audio lock, live voice, voice-to-brain gateway, 3-tier safety gate, double-Esc kill switch, and this tray shell. Do not start Phase 2 until the owner asks. The live tray icon, Ctrl+Shift+Space, Speakers/Headphones switch, and Double-Esc check is still the owner's.
