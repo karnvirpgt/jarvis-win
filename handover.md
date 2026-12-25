@@ -37,13 +37,13 @@ A second check ran through `brick1_brain.py`: a PC-stats question called `get_pc
 
 ## 4. Next brick
 
-Brick 2 script is written. Run it and fill the device IDs below before anyone starts Brick 3. Do not modify `brick1_brain.py`.
+Brick 2 device IDs are locked in the Brick 2 section. Brick 3 is verified. Do not modify `brick1_brain.py`.
 
 ---
 
 # Handover — Brick 2 Audio Loopback
 
-Script is on disk. Device IDs are not locked yet. The owner must run the script, speak during the 4 seconds, and hear the playback plus the short beep.
+Script is on disk and stays as the loopback test. The owner locked the device IDs below on 2026-12-25 for Brick 3. Do not edit `brick2_audio.py`.
 
 ## 1. PowerShell command
 
@@ -72,25 +72,75 @@ Checked in `.venv` on 2026-12-25:
 
 Library check only, on the Windows default pair: input settings 16000 Hz mono int16 passed, and output settings 16000 Hz and 24000 Hz mono int16 passed. WASAPI copies of the same headphones rejected 16000 Hz and 24000 Hz (`Invalid sample rate`). Use the device ID the script marks DEFAULT, unless a later run prints a traceback for that ID.
 
-## 3. Device IDs — fill these after you hear yourself
+## 3. Device IDs — owner locked
 
-One unattended run on 2026-12-25 used Enter/Enter (Windows defaults) and answered headphones. Playback and the 24 kHz beep finished with no error. Peak volume was 3 / 32767, so the mic is not verified. Speak on the next run, or pick another input ID if the peak stays near 0.
-
-Windows defaults from that run (not locked):
-
-- Input: ID 1, Microphone (USB Condenser Micro, MME
-- Output: ID 4, Headphones (Fenda F7700X), MME
-
-Verified lines (leave blank until you hear your own voice):
+An earlier unattended run had peak volume 3 / 32767, so that run did not prove the mic. The owner later locked these MME devices. Windows calls the speaker "Headphones (Fenda F7700X)", and the owner still set the echo guard on because it is a desk speaker. Do not move these IDs to WASAPI. WASAPI rejects 16 kHz and 24 kHz on this PC.
 
 ```
-MIC_DEVICE_ID=
-SPEAKER_DEVICE_ID=
-SPEAKER_ECHO_GUARD=
+MIC_DEVICE_ID=1
+SPEAKER_DEVICE_ID=4
+SPEAKER_ECHO_GUARD=true
 ```
 
-`SPEAKER_ECHO_GUARD=true` for speakers. `SPEAKER_ECHO_GUARD=false` for headphones.
+- Input: ID 1, Microphone (USB Condenser Micro), MME, 1 input channel
+- Output: ID 4, Headphones (Fenda F7700X), MME, 2 output channels
+- `SPEAKER_ECHO_GUARD=true` means speakers / half-duplex. `false` means headphones / full-duplex.
 
 ## 4. Next brick
 
-After the IDs above are filled, build only Brick 3: `brick3_voice.py`. No system tray, hotkey, or change to `brick1_brain.py`.
+Brick 3 is `brick3_voice.py`. Do not modify `brick1_brain.py` or `brick2_audio.py`.
+
+---
+
+# Handover — Brick 3 Live Voice
+
+Owner-verified on 2026-12-25. Spoken conversation passed. Do not edit `brick3_voice.py` while building a later brick.
+
+## 1. PowerShell command
+
+Run this from any folder. Press Enter at the audio prompt to keep speakers and the echo guard. Press `H` only if headphones are plugged in. Speak after `[LISTENING]`. Press Ctrl+C to stop.
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\Activate.ps1; python .\brick3_voice.py
+```
+
+Same virtual environment if `Activate.ps1` is blocked:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick3_voice.py
+```
+
+## 2. Verified package, model, and socket
+
+Checked in `.venv` on 2026-12-25:
+
+- Python: 3.15.2
+- google-genai: 3.12.0
+- `GEMINI_VOICE_MODEL=models/gemini-4-live`
+- Live socket API version: `v1beta`
+
+`models.list()` on `v1beta` returns display name `Gemini 4 Live` with API id `models/gemini-4-live` and action `bidiGenerateContent`. There is no display name `Gemini 2.5 Flash Native Audio Dialog` on this account. The listed backup is display name `Gemini 2.5 Flash Native Audio Latest`, API id `models/gemini-2.5-flash-native-audio-latest`.
+
+A real `client.aio.live.connect` to `models/gemini-4-live` with audio responses, on `v1beta`, returned setup complete. No HTTP 404 and no close code 1008. The same handshake on `v1` returns HTTP 404. `brick3_voice.py` already pins `v1beta`, so that file was not changed. `gemini-live-1` was the earlier socket check and is capped at 20 requests per day on this account, so it is no longer the saved voice model.
+
+SDK signatures inspected on this install:
+
+- `AsyncLive.connect(self, *, model: str, config: LiveConnectConfig | None = None)`
+- `AsyncSession.send_realtime_input(self, *, audio: Blob | None = None, ...)`
+- `LiveConnectConfig.response_modalities`
+
+Mic audio is 16000 Hz, mono, int16. Speaker audio is 24000 Hz, mono, int16. Half-duplex drops mic chunks during playback and for 350 ms after the playback buffer drains. Full-duplex keeps the mic open so you can interrupt.
+
+## 3. Hardware locked for this brick
+
+```
+MIC_DEVICE_ID=1
+SPEAKER_DEVICE_ID=4
+SPEAKER_ECHO_GUARD=true
+```
+
+Both IDs are MME. Do not switch them to WASAPI.
+
+## 4. Next brick
+
+Brick 3 is verified. The next brick is Brick 4, `brick4_jarvis.py`: Gemini calls Claude through one `consult_brain` tool. Do not start Brick 4 until the owner asks. Do not add a tray icon, hotkey, or wake word in this brick.
