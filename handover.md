@@ -519,3 +519,151 @@ Both IDs are MME. Do not switch them to WASAPI.
 Brick 8 is Async Background Coding Workers. Do not start it until the owner asks. Do not add a wake word, a cloud vector database, or a Windows Registry auto-start in Brick 7.
 
 The live test is still the owner's. Say a fact and ask J.A.R.V.I.S. to remember it. Quit. Start the launcher again, or restart the PC, and ask what it remembers on the first turn.
+
+---
+
+# Handover — Brick 8 Async Background Coding Workers
+
+`brick8_workers.py` is on disk (548 lines). `launch_jarvis.bat` starts it. `brick1_brain.py`, `brick2_audio.py`, `brick3_voice.py`, `brick4_jarvis.py`, `brick5a_power.py`, `brick5b_tray.py`, `brick6_resilient.py`, and `brick7_memory.py` were not edited. `launch_jarvis.bat` and `requirements.txt` were not edited in this pass. No new packages. `--check-only` passed again on 2026-12-26 with exit code 0. Do not commit until the owner finishes a live spoken re-test.
+
+## 1. Daily launch
+
+Double-click `launch_jarvis.bat` wherever the project folder is, or run it from a console. The bat file uses `cd /d "%~dp0"`, so it enters its own folder and starts `.\.venv\Scripts\python.exe .\brick8_workers.py`. It is not pinned to `C:\jarvis-win`. `brick7_memory.py` stays on disk. Leave the console open. The window pauses only when Python exits with an error.
+
+Same command from any console:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick8_workers.py
+```
+
+Daily start does not run the safety self-check. It does not send a file to the Recycle Bin, and it does not start a coding CLI.
+
+Full Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A checks, then the tray:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick8_workers.py --check
+```
+
+Those same checks, then exit 0. No Live socket, no tray, and no real grok or codex process:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick8_workers.py --check-only
+```
+
+Ctrl+Shift+Space still pauses or resumes the mic. Esc twice within 450 ms still stops speech and a running PowerShell child. It does not stop a background coding worker. Stop a worker by voice with `stop_worker`, from the tray item **Stop All Workers**, or by quitting. Quit from **Exit J.A.R.V.I.S.** The exit path stops every running worker and closes the SQLite memory database so the WAL can checkpoint.
+
+## 2. Coding CLIs, voice alert, and what the check proved
+
+Same voice, brain, and memory locks as Brick 7. `--check-only` on 2026-12-26 ran Brick 8, then Brick 7, then Brick 6, then Brick 5B, then Brick 5A, and exited 0.
+
+- Python: 3.15.2, existing `.venv` only
+- google-genai: 3.12.0
+- anthropic: 2.25.0
+- `GEMINI_VOICE_MODEL=models/gemini-4-live`
+- Live socket: `v1beta`
+- `CLAUDE_BRAIN_MODEL=claude-sonnet-5-6`
+
+`shutil.which` on this PC, read on 2026-12-26. The code does not store these paths. Another PC finds whatever is on its own live PATH:
+
+- grok: `C:\Users\i9PC\.grok\bin\grok.EXE`
+- codex: `C:\Users\i9PC\AppData\Local\Programs\OpenAI\Codex\bin\codex.EXE` (Codex v0.180.0)
+- gemini: `C:\Users\i9PC\AppData\Roaming\npm\gemini.CMD`
+- agy: `C:\Users\i9PC\AppData\Local\agy\bin\agy.EXE`
+- omp: `C:\Users\i9PC\AppData\Local\omp\omp.exe` (omp v19.8.14)
+- claude: not on PATH
+
+Flags were read from each CLI's `--help` on this PC, then checked with a real run. They were not guessed. stdin is closed, so each prompt is an argument, not a pipe. The argument lists Brick 8 launches are:
+
+- grok: `grok --always-approve -p <task>`
+- codex: `codex -a never exec --skip-git-repo-check --approve-for-me <task>`
+- gemini: `gemini -p <task> --approval-mode auto_edit`
+- agy: `agy --mode auto -p <task>`
+- claude: `claude -p <task>` (kept in the registry even while it is missing, so a later install is picked up on the next scan)
+- omp: `omp --auto-approve --no-session -p <task>`
+
+The live crash in `logs\worker_w0001.log` was `error: unexpected argument '-a' found`. `-a` / `--ask-for-approval` is a root `codex` option, not a `codex exec` option. `never` means do not ask a person. It now stays before `exec`. `--full-auto` is not in this PC's help, so it is not used. `--approve-for-me` is the exec flag that reviews tool approval inside the workspace-write sandbox. Help rejects combining it with `-s` / `--sandbox`, so the sandbox flag is omitted. `dangerously-bypass-approvals-and-sandbox` is not used.
+
+`--always-approve` is grok's verified "auto-approve all tool executions" flag, and it is placed before `-p` so `-p` still receives the task. `-p` / `--single` prints one response and exits. Gemini `-p` / `--prompt` is the headless one-shot. `auto_edit` auto-approves edit tools. `yolo` is not the default. agy is not a GUI-only app. `agy -p` with no prompt exits 2 and prints `flag needs an argument: -p`. `--mode auto` is one of the verified modes (`accept-edits`, `auto`, `plan`). `--dangerously-skip-permissions` is not used. Claude Code is registered as `claude -p <task>` so another PC, or a later install on this one, is detected without editing Python and without restarting J.A.R.V.I.S.
+
+omp v19.8.14 help says `-p` / `--print` is "Non-interactive mode: process prompt and exit". The documented example is `omp -p "List all .ts files in src/"`. The prompt is the positional message, so it stays last. `--auto-approve` is "Auto-approve all tool calls (skip approval prompts)". It is required because the worker closes stdin. `--no-session` is "Don't save session". `--no-tools` is only for the probe below, so a real coding task can still edit. There is no headless `omp` subcommand for this. Root `-p` is the one-shot. This PC has no default omp model. A spoken omp worker will say so until `omp` itself has a model selected. Do not hardcode a model id into the adapter.
+
+Real one-line probes on 2026-12-26, each in an empty temp folder, stdin closed, asked only to print OK and not to edit files:
+
+- grok `--permission-mode plan -p <prompt>`: exit 0 in about 10 seconds. Output was `OK`. No `unexpected argument`.
+- codex `-a never exec --skip-git-repo-check --approve-for-me --color never <prompt>`: exit 0 in 4.4 seconds. Output contained `OK`. Sandbox line was `workspace-write`. The temp folder gained no files except the probe log. No `unexpected argument`. An earlier probe that also passed `-s read-only` printed OK, but Codex warned that non-interactive exec would reject approval requests. `--approve-for-me` removed that warning. A trial that combined `--approve-for-me` with `-s workspace-write` failed immediately with `cannot be used with '--sandbox'`.
+- gemini `-p <prompt> --approval-mode plan`: exit 41 in about 2 seconds. No `unexpected argument`. Gemini answered that the folder is not trusted, so it forced approval mode `default`, and that this PC has no Gemini auth set (`GEMINI_API_KEY`, Vertex, or GCA). The flag list was accepted. The run stopped on account setup.
+- agy `--sandbox --mode plan -p <prompt>`: exit 0 in about 12 seconds. Output was `OK`. No `unexpected argument`.
+- claude was not probed because it is not installed.
+- omp `--auto-approve --no-session --no-tools --thinking=off --max-time=30 --model claude-sonnet-5-6 -p <prompt>`: exit 0 in 1.8 seconds. Output contained `OK`. The temp folder stayed empty. No `unexpected argument`. A run without a model exited 1 in 2.4 seconds with `No default model selected` and the same flags accepted. `--model gemini` and `--model sonnet` were accepted too, then failed on retired model ids (`gemini-1.5-flash`, `claude-sonnet-4-5`). Those were model misses, not flag errors. Production does not pass `--no-tools`, `--thinking=off`, `--max-time`, or `--model`.
+
+Every `list_workers` and `start_coding_worker` call scans again. There is no cached engine list. `_live_path()` reads `Path` from `HKCU\Environment` and `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment` with Python's `winreg`, expands `%VAR%` with `os.path.expandvars`, then merges that with the current process `PATH`. A missing registry key is skipped. Any other registry or merge error is printed and the scan falls back to the process `PATH`. Installing or deleting a CLI shows up on the next question without restarting J.A.R.V.I.S.
+
+Optional `workers.json` next to `brick8_workers.py` is read fresh on every scan. A custom engine needs `{task}` inside its args. A bad file prints the traceback and `[WORKERS] Ignoring malformed ...`, then the built-in list still works. Example:
+
+```json
+{"mycli": {"cmd": "mycli", "args": ["--prompt", "{task}"]}}
+```
+
+Add `"interactive": true` and omit args for a GUI-only tool. `list_workers` then shows `mycli detected (interactive only)` and a start request is refused. `workers.json` is local config for that PC. Do not put secrets in it. The check writes only a temp copy. Do not commit the real file.
+
+If `list_workers` does not show a CLI the user asked for, Claude calls Tier 1 `inspect_cli_worker`. The name must match `^[A-Za-z0-9._-]+$`. A value such as `omp & dir` is rejected before anything runs. A missing command is reported as not installed. A found command is run as `[exe, "--help"]` with stdin closed, no window, a 10 second cap, and at most 2500 characters returned, plus the resolved path.
+
+Tier 2 `register_worker` takes a lowercase slug, a command name that exists on the live PATH, and `args_json` (a JSON list of strings). `{task}` is required unless `interactive` is true. It stages `PENDING_APPROVAL: register worker <name> in workers.json using <cmd> <args>`. Same-turn approve does not write. The next turn's approve merges the entry into `workers.json` through a temp file and `os.replace`. The next scan sees the new worker without a restart.
+
+`_strip_thinking()` walks `brain.history` and drops assistant `thinking` and `redacted_thinking` blocks. `text` and `tool_use` stay. An assistant message that would be empty becomes `[{"type": "text", "text": "(ok)"}]`. `_ask()` strips immediately before the Claude call and again in a `finally` block, so a trimmed history cannot keep a signature that belonged to a dropped prefix. If the call still raises an error whose text contains both `thinking` and `signature`, Brick 8 strips again. If that changes nothing, or a thinking block is still there, it clears `brain.history`, prints `[BRAIN RECOVERY] Cleared stale thinking history`, and retries the call once.
+
+`Job.ended` is set when a job reaches `done`, `failed`, `timeout`, `stopped`, or a failed `Popen`. `elapsed()` then returns that frozen moment. A finished worker does not keep counting.
+
+If `Popen` cannot start the process, the job is marked `failed`, the error is stored on the job, and the tool result says `Failed to start`. It does not stay `running`, and no watcher thread is left behind. When a job is not `done`, the spoken alert adds `Error:` plus the last non-empty output line, cleaned and cut at 120 characters.
+
+Worker logs: `C:\jarvis-win\logs\worker_<job_id>.log`. `.gitignore` already ignores `logs/`. This command prints `logs/worker_test.log`:
+
+```powershell
+git check-ignore logs/worker_test.log
+```
+
+At most 2 workers run. Each one is killed after 300 seconds. The watcher is a daemon thread. `taskkill /T /F /PID` stops the process tree, and `proc.kill()` is the fallback. Commands are argument lists. `shell=True` is not used.
+
+Tier 1 runs now: `list_workers`, `worker_status`, `stop_worker`. Tier 2 `start_coding_worker` stages into Brick 5A's pending slot and runs only after `confirm_pending_action("approve")` on a later turn. Tier 3 reuses `_path_block`, `_PS_BAD`, and the `.env` / credential checks. A third worker is refused while two are running.
+
+When a worker finishes, the watcher prints `[WORKER DONE]` and alerts once. If the Live session is connected, the mic is unmuted, and the model is not speaking, Brick 8 schedules `send_client_content`. The signature inspected on google-genai 3.12.0 is:
+
+`AsyncSession.send_client_content(self, *, turns: Content | ContentDict | list[Content | ContentDict] | None = None, turn_complete: bool = True) -> None`
+
+The call uses `types.Content(role="user", parts=[types.Part(text=...)])` and `turn_complete=True`. If the mic is muted, the session is down, or J.A.R.V.I.S. is speaking, the same sentence goes to a tray notification and is kept for the next worker-status answer.
+
+Claude's cached block 1 is Brick 7's block plus the worker rules, still with `cache_control: {"type": "ephemeral"}`. Block 2 is still the uncached live memory snapshot. Gemini's persona sends background coding and worker requests through `consult_brain`.
+
+The check used `tempfile.mkdtemp()` and a temp `workers.json`. It did not call grok, codex, gemini, agy, claude, or omp, and it did not create the real memory folder or the real `workers.json`. It does not require this PC's CLIs to be installed. It proved a worker appearing and disappearing from a temp PATH directory, a temp `claude.cmd` being picked up by the built-in Claude adapter and disappearing when that file is deleted, malformed `workers.json` being ignored, an interactive-only engine being listed and refused, the Tier 3 blocks for `C:\Windows`, `C:\`, and a `.env` task, a same-turn refusal, a later approve that wrote the log and fired the completion callback, a failed `Popen` marked `failed` instead of `running`, a clean refusal of a third worker, an immediate `stop_worker` on a sleeping process, Double-Esc leaving that sleeping process alive, and an 11-item tray menu. It also proved `_strip_thinking()` keeps `text` and `tool_use`, replaces an all-thinking assistant message with `(ok)`, and that `_ask()` recovers from a simulated `Invalid signature in thinking block` on one retry. Finished and failed jobs keep a frozen `elapsed()`. `inspect_cli_worker` read `JB8-HELP-OK` from a temp `.cmd` and rejected `omp & dir`. `register_worker` stayed pending on the same turn, then the next approve wrote the temp `workers.json`, and the next scan saw `jb8reg`. The menu keeps every Brick 7 item and adds **Stop All Workers (N running)** and **Open Worker Logs Folder** directly above **Exit J.A.R.V.I.S.** The console shows a JSON traceback and a `WinError 216` traceback during that check. Those are the malformed-file test and the bad-exe test. The check still exits 0.
+
+Mic queue stays 25. Claude still runs through `asyncio.to_thread()`. Echo-guard cooldown stays 350 ms. Double-Esc stays 450 ms. Hotkey debounce stays 400 ms. Reconnect, muted standby, and `wake.clear()` stay in `brick6_resilient.py`.
+
+## 3. Tray and locked hardware
+
+Tray menu:
+
+- Status label (read-only)
+- Toggle Voice (Ctrl+Shift+Space)
+- Audio Mode: Speakers (Half-Duplex)
+- Audio Mode: Headphones (Full-Duplex)
+- Reconnect Voice Now
+- Kill / Stop Speech (Double-Esc)
+- Open C:\jarvis-win Folder
+- Open Memory File (MEMORY.md)
+- Stop All Workers (N running)
+- Open Worker Logs Folder — creates the `logs` folder beside `brick8_workers.py` if it is missing, then opens it. On this PC that folder is `C:\jarvis-win\logs`
+- Exit J.A.R.V.I.S.
+
+```
+MIC_DEVICE_ID=1
+SPEAKER_DEVICE_ID=4
+SPEAKER_ECHO_GUARD=true
+```
+
+Both IDs are MME. Do not switch them to WASAPI.
+
+## 4. Next brick
+
+Brick 9 is Local Offline Wake Word. Do not start it until the owner asks. Do not add a wake word, screen vision, or a Windows Registry auto-start in Brick 8.
+
+The live spoken re-test is still the owner's. Ask J.A.R.V.I.S. to start a codex worker, say Confirm on the next turn, then ask for worker status after it finishes. A long back-and-forth should no longer jam the brain with `Invalid signature in thinking block`. Worker status after a finish should keep the same elapsed seconds. Do not commit before that test.
