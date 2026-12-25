@@ -212,3 +212,62 @@ Both IDs are MME. Do not switch them to WASAPI. The smoke check printed `Mic ID 
 ## 4. Next brick
 
 Brick 5 is `brick5_power.py`: PowerShell commands, the 3-tier safety gate, the double-Esc kill switch, and the system tray. Do not start Brick 5 until the owner asks. Do not add a tray icon, hotkey, or wake word in Brick 4.
+
+---
+
+# Handover — Brick 5A OS Tools and Safety Gate
+
+`brick5a_power.py` is on disk. `brick1_brain.py`, `brick2_audio.py`, `brick3_voice.py`, and `brick4_jarvis.py` were not edited. Local smoke passed on 2026-12-25. Do not commit until the owner finishes a live spoken test. There is no system tray, wake word, or global hotkey in this brick.
+
+## 1. PowerShell command
+
+Press Enter at the audio prompt for speakers and the echo guard. Press `H` only if headphones are plugged in. Speak after `[LISTENING]`. Press Esc twice within 450 ms to stop speech and kill a running PowerShell child. The session stays up and returns to `[LISTENING]`. Press Ctrl+C to quit.
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\Activate.ps1; python .\brick5a_power.py
+```
+
+Same virtual environment if `Activate.ps1` is blocked:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick5a_power.py
+```
+
+Startup runs `_self_check()` before the audio prompt. That check sends one tiny temp file to the Recycle Bin and kills a hidden PowerShell sleep. Expect a short pause, then the same headphone question as Brick 3.
+
+Terminal lines are the Brick 4 lines, plus `[TOOL name]` when Claude calls a Windows tool, and `[KILL SWITCH ACTIVATED]` on a real double-Esc.
+
+## 2. Packages, models, and what the smoke proved
+
+Checked in `.venv` on 2026-12-25. Both new packages were pure-Python wheels. pip did not compile anything.
+
+- Python: 3.15.2
+- send2trash: 2.2.0
+- pynput: 1.8.2 (pulls six 1.17.0, also a wheel)
+- google-genai: 3.12.0
+- anthropic: 2.25.0
+- `GEMINI_VOICE_MODEL=models/gemini-4-live`
+- Live socket: `v1beta`
+- `CLAUDE_BRAIN_MODEL=claude-sonnet-5-6`
+
+pynput 1.8.2 imported on this Python and its keyboard listener started and stopped. The ctypes `GetAsyncKeyState` fallback was not needed.
+
+Claude's system prompt is a text block with `cache_control: {"type": "ephemeral"}`. The live socket, mic queue of 25, `asyncio.to_thread()` for Claude, MME check, 350 ms echo guard, and headphone prompt are the Brick 3 and Brick 4 functions. This file points Brick 4's in-memory persona, tool text, Gate, and tool handler at the Brick 5A versions when the voice session starts. The Brick 4 file on disk is unchanged.
+
+The smoke did not call Claude or Gemini. It passed import, `_self_check()`, the MME device check, and one more Tier 3 block. The MME lines were `Mic ID 1: Microphone (USB Condenser Micro [MME]` and `Speaker ID 4: Headphones (Fenda F7700X) [MME]`. The extra block printed `BLOCKED_TIER_3: destructive PowerShell pattern` for `Format-Volume -DriveLetter C`.
+
+`_self_check()` also proved: Tier 3 refuses shutdown, reg delete HKLM, diskpart, bcdedit, Restart-Computer, Stop-Computer, `Remove-Item -Recurse` on `C:\`, `Get-Content .env`, and trash or move paths under `C:\Windows`, `C:\`, `C:\Program Files`, and `C:\Program Files (x86)`. A missing `.env` path and `credentials.json` are refused before any file is opened. `Get-Date` is not a Tier 3 pattern. `file://` URLs and app names outside the allowlist are refused. A Tier 2 trash stays pending: a same-turn approve does not run, cancel leaves the file, and a later approve sends it to the Recycle Bin with send2trash. Double-Esc inside 450 ms prints the kill banner, clears the speaker buffer, and kills a live PowerShell process.
+
+## 3. Hardware locked for this brick
+
+```
+MIC_DEVICE_ID=1
+SPEAKER_DEVICE_ID=4
+SPEAKER_ECHO_GUARD=true
+```
+
+Both IDs are MME. Do not switch them to WASAPI.
+
+## 4. Next brick
+
+Brick 5B is the system tray, wake word, and global activation hotkey. Do not start Brick 5B until the owner asks. Do not commit Brick 5A until the spoken test is done.
