@@ -19,7 +19,9 @@ def _pause(state, delay):
     # Quit and Reconnect Voice Now must win even if the Event was already consumed.
     end = time.monotonic() + delay
     while not state.quitting and not state.force and (left := end - time.monotonic()) > 0:
-        state.wake.wait(min(0.05, left))
+        state.wake.clear()
+        if state.quitting or state.force: break
+        state.wake.wait(min(0.25, left))
     return state.quitting or state.force
 
 def _loop(state, run, brain, now=time.monotonic, pause=_pause):
@@ -43,7 +45,10 @@ def _loop(state, run, brain, now=time.monotonic, pause=_pause):
         if forced: continue
         if muted:
             print("[STANDBY]")
-            while not state.quitting and state.muted and not state.force: state.wake.wait(0.25)
+            while not state.quitting and state.muted and not state.force:
+                state.wake.clear()
+                if state.quitting or not state.muted or state.force: break
+                state.wake.wait(0.25)
             if state.quitting: break
             with state.lock: state.force, state.phase = False, "RECONNECTING"
             print("[RECONNECTING]"); delay = 2.0
@@ -190,6 +195,8 @@ def _self_check():
         t0 = time.monotonic(); assert state.phase == "RECONNECTING"; stop_session(state); stop_session(state)
         assert time.monotonic() - t0 < 2 and not state.voice.is_alive() and state.quitting
     assert "backoff drop" in buf.getvalue() and "ConnectionError" in buf.getvalue()
+    nap = _state(False); nap.wake.set(); t0 = time.monotonic(); slept = _pause(nap, 0.15)
+    assert slept is False and not nap.quitting and not nap.force and not nap.wake.is_set() and time.monotonic() - t0 >= 0.12
     b5._reset_host()
 
 def main():
