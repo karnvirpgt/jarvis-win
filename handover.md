@@ -339,3 +339,88 @@ Both IDs are MME. Do not switch them to WASAPI.
 ## 4. Phase 1
 
 Phase 1 core is complete: cognitive brain, audio lock, live voice, voice-to-brain gateway, 3-tier safety gate, double-Esc kill switch, and this tray shell. Do not start Phase 2 until the owner asks. The live tray icon, Ctrl+Shift+Space, Speakers/Headphones switch, and Double-Esc check is still the owner's.
+
+---
+
+# Handover — Brick 6 Resilient Voice
+
+`brick6_resilient.py` is on disk (225 lines). `launch_jarvis.bat` is the 1-click launcher. Phase 1 files were not edited: `brick1_brain.py`, `brick2_audio.py`, `brick3_voice.py`, `brick4_jarvis.py`, `brick5a_power.py`, and `brick5b_tray.py`. `requirements.txt` was not changed. No new packages. `--check-only` passed on 2026-12-26. The owner asked to commit and push the same day. The live tray, reconnect, standby, and hotkey test is still the owner's to run.
+
+## 1. Daily launch
+
+Double-click `C:\jarvis-win\launch_jarvis.bat`, or run that file from a console. It changes to `C:\jarvis-win` and starts `.\.venv\Scripts\python.exe .\brick6_resilient.py`. It does not call `Activate.ps1`, so a PowerShell execution-policy block cannot stop it. Leave the console open. The log stays visible while the tray is running. The window pauses only when Python exits with an error, so a crash does not vanish.
+
+Same command from any console:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick6_resilient.py
+```
+
+Daily start does not run `brick5a_power._self_check()`. It does not send a temp file to the Recycle Bin, and it does not start or kill a PowerShell sleep. It still loads settings and requires the mic and speaker to be MME devices before the tray opens.
+
+Full Brick 6, Brick 5B, and Brick 5A self-checks, then the tray:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick6_resilient.py --check
+```
+
+Those same checks, then exit 0. No Live socket and no tray:
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick6_resilient.py --check-only
+```
+
+Ctrl+Shift+Space pauses or resumes the mic. The session stays up while the socket is healthy. Esc twice within 450 ms still stops speech and a running PowerShell child. Quit from the tray menu **Exit J.A.R.V.I.S.**
+
+## 2. Models and what the check proved
+
+Same locks as Phase 1. `--check-only` on 2026-12-26 ran Brick 6, then Brick 5B, then Brick 5A, and exited 0.
+
+- Python: 3.15.2, existing `.venv` only
+- google-genai: 3.12.0
+- anthropic: 2.25.0
+- pystray: 0.19.5
+- pillow: 13.0.0
+- pynput: 1.8.2
+- `GEMINI_VOICE_MODEL=models/gemini-4-live`
+- Live socket: `v1beta`
+- `CLAUDE_BRAIN_MODEL=claude-sonnet-5-6`
+
+Mic queue stays 25. Claude still runs through `asyncio.to_thread()`. Echo-guard cooldown stays 350 ms. Double-Esc stays 450 ms. The hotkey debounce stays 400 ms. One `Brain` is created for the process and kept across reconnects, including its history list. Between attempts the loop clears `in_model_turn`, `drop_turn`, and the old gate. It does not wipe a pending Tier 2 action.
+
+Brick 6's own check proved: backoff waits go 2s, 4s, 8s, 15s, and a session that lasts at least 30 seconds resets the next wait to 2 seconds; a socket drop while the mic is paused prints the raw exception, enters STANDBY, and does not backoff; unmute wakes that wait and prints `[RECONNECTING]`; Speakers to Headphones updates the hover text while the icon stays teal; stop during a backoff wait returns, and a second stop does nothing extra.
+
+## 3. Reconnect, standby, tray, and locked hardware
+
+The voice loop runs on the `jarvis-voice` thread inside `while not state.quitting`. A Gemini timeout or a dropped socket prints the raw traceback. The icon goes amber and the status says RECONNECTING. Retries wait 2 seconds, then 4, then 8, then 15, and they stay at 15 until a session has been up for at least 30 seconds.
+
+If the socket closes while the mic is paused, the icon goes red and the status says STANDBY. It does not keep dialing. Ctrl+Shift+Space, or **Toggle Voice** on the tray, wakes it immediately and reconnects. **Reconnect Voice Now** skips a standby or backoff wait. If a socket is already up and stuck, that item cancels it without quitting, then the worker connects again.
+
+Icon color: teal while listening, amber while speaking, busy, or reconnecting, red while muted, on standby, while exiting, or for one second after Double-Esc.
+
+Hover text updates when the color changes or when the status line changes. Switching Speakers and Headphones updates the tooltip while the icon stays teal. A mode click still only changes `b5.HOST.gate.enabled` in memory. The next launch reads `SPEAKER_ECHO_GUARD` from `.env` again. This brick does not write `.env`.
+
+Tray menu:
+
+- Status label (read-only)
+- Toggle Voice (Ctrl+Shift+Space)
+- Audio Mode: Speakers (Half-Duplex)
+- Audio Mode: Headphones (Full-Duplex)
+- Reconnect Voice Now
+- Kill / Stop Speech (Double-Esc)
+- Open C:\jarvis-win Folder
+- Exit J.A.R.V.I.S.
+
+Exit wakes any reconnect or standby wait, stops the hotkey, kills a PowerShell child, cancels the active asyncio loop, and joins the voice thread.
+
+```
+MIC_DEVICE_ID=1
+SPEAKER_DEVICE_ID=4
+SPEAKER_ECHO_GUARD=true
+```
+
+Both IDs are MME. Do not switch them to WASAPI.
+
+## 4. Next brick
+
+Brick 7 is Persistent Local Memory. Do not start it until the owner asks. Do not add SQLite, background coding workers, a wake word, or a Windows Registry auto-start in Brick 6. The live tray, reconnect, standby, and hotkey test is still the owner's.
