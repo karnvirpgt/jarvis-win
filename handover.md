@@ -667,3 +667,108 @@ Both IDs are MME. Do not switch them to WASAPI.
 Brick 9 is Local Offline Wake Word. Do not start it until the owner asks. Do not add a wake word, screen vision, or a Windows Registry auto-start in Brick 8.
 
 The live spoken re-test is still the owner's. Ask J.A.R.V.I.S. to start a codex worker, say Confirm on the next turn, then ask for worker status after it finishes. A long back-and-forth should no longer jam the brain with `Invalid signature in thinking block`. Worker status after a finish should keep the same elapsed seconds. Do not commit before that test.
+
+---
+
+# Handover — Live microphone and speaker menu
+
+Verified on 2026-12-26. `brick1_brain.py` through `brick7_memory.py` were not edited.
+
+## What changed
+
+- `audio_devices.py` lists Windows microphones and speakers whose host API name contains `MME` and that have at least one channel. WASAPI, DirectSound, and WDM-KS are left out. WASAPI rejects 16 kHz and 24 kHz on this PC.
+- `brick8_workers.py` no longer requires `MIC_DEVICE_ID` or `SPEAKER_DEVICE_ID` at startup. It still loads `GEMINI_API_KEY`, `GEMINI_VOICE_MODEL`, and `SPEAKER_ECHO_GUARD` from `.env`.
+- Choice order: a saved device name, then a `.env` device number if that number is still an MME device, then the Windows default if that default is MME, otherwise the first MME device. If no MME microphone or no MME speaker exists, startup raises a clear error.
+- The tray items **Microphone** and **Speaker** sit directly under Audio Mode. Each device is a radio item. A click saves the name, prints `[AUDIO] Mic -> ...` or `[AUDIO] Speaker -> ...`, and reconnects the voice session so the new device is used. The Speakers / Headphones echo guard stays a manual choice.
+- Names are stored in `audio_config.json` beside `brick8_workers.py`, written through a temp file and `os.replace`. `.gitignore` now ignores `audio_config.json` and `workers.json`. Do not commit either file.
+
+## Verification
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick8_workers.py --check-only
+```
+
+Exit code 0. The check ends with:
+
+```
+[CHECK] Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A passed.
+```
+
+The check proved a saved name beats the `.env` number, a missing name falls through, the temp `audio_config.json` is replaced atomically, and the tray menu contains the Microphone and Speaker submenus. It used a temporary config file and did not change a real `audio_config.json`. The JSON traceback and the `WinError 216` traceback in that run are the existing bad-workers-file test and the bad-exe test.
+
+## Next step
+
+On this PC the MME numbers have moved. Input 1 is the ChatterBuds headset mic, input 2 is the USB condenser, output 4 is Microsoft Sound Mapper, output 5 is the ChatterBuds headphones, and output 6 is the Fenda headphones. If `.env` still has the old mic 1 and speaker 4, the first launch uses those current numbers until you pick devices in the tray. Pick the USB condenser and the Fenda headphones once. The saved names then stick even if Windows renumbers the devices.
+
+Launch with `launch_jarvis.bat`, change Microphone and Speaker from the tray, and confirm the voice returns on the new devices. Review `git status` and commit when you are ready. Do not start the wake word in this step.
+
+---
+
+# Handover — Audio menu polish
+
+Verified on 2026-12-26. `brick1_brain.py` through `brick7_memory.py` were not edited.
+
+## What changed
+
+- The Microphone and Speaker menus hide **Microsoft Sound Mapper** when any other MME device of that kind exists. The mapper is used only if it is the only MME device, so a saved name or an old `.env` number can no longer select it while a real microphone or speaker is present.
+- Each voice connect, including a device switch, drops microphone audio for 0.7 seconds. That covers the pop a Bluetooth headset makes when the stream opens, so Gemini does not treat the pop as speech.
+- Clicking the microphone or speaker that is already selected does nothing. It does not rewrite `audio_config.json` and it does not reconnect. Speakers / Headphones stays a manual choice.
+
+## Verification
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick8_workers.py --check-only
+```
+
+Exit code 0. The check ends with `[CHECK] Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A passed.` It confirmed the mapper is hidden while real MME devices exist, the 0.7 second gate drops audio at creation and allows it after the window, and clicking the current device does not print `[RECONNECTING]`. The JSON traceback and the `WinError 216` traceback are the existing bad-workers-file test and the bad-exe test.
+
+## Next step
+
+Launch with `launch_jarvis.bat`. Pick the USB condenser under Microphone and the Fenda headphones under Speaker. Sound Mapper will not be in those lists. Review `git status` and commit when you are ready.
+
+---
+
+# Handover — Microphone warm-up starts when the mic opens
+
+Verified on 2026-12-26. `brick1_brain.py` through `brick7_memory.py` were not edited.
+
+## What changed
+
+- `WarmupGate` in `brick8_workers.py` no longer starts its quiet window when the gate object is created. The Live connection is opened after that, so a 0.7 second timer was already over before the microphone started.
+- The window now starts on the first microphone callback. That first call sets an 0.8 second deadline and drops mic audio until the deadline passes. After that, the normal echo guard applies.
+
+## Verification
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick8_workers.py --check-only
+```
+
+Exit code 0. The check ends with `[CHECK] Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A passed.` It confirmed the deadline is empty right after construction, the first `drop_mic()` sets it and returns dropped, and a past deadline lets audio through. The JSON traceback and the `WinError 216` traceback are the existing bad-workers-file test and the bad-exe test.
+
+## Next step
+
+Launch with `launch_jarvis.bat` and confirm the Bluetooth pop is not spoken back as words. The saved devices stay the USB condenser and the ChatterBuds headphones until you pick another speaker in the tray. Review `git status` and commit when you are ready.
+
+---
+
+# Handover — Switch mic or speaker without dropping the call
+
+Verified on 2026-12-26. `brick1_brain.py` through `brick7_memory.py` were not edited.
+
+## What changed
+
+- `audio_devices.py` adds `AudioRouter`. It keeps one microphone stream (16 kHz, mono, int16, 1600-sample blocks) and one speaker stream (24 kHz, mono, int16, 2400-sample blocks). A tray change stops and reopens only that one stream. The same speaker callback keeps reading the audio already queued, so a sentence can continue on the new speaker. If the new device fails to start, the traceback is printed and the previous device is opened again. `sounddevice._terminate()` is not called.
+- `brick8_workers.py` now runs the Gemini Live call in `_run_live`. Changing Microphone or Speaker during that call swaps the stream in place. It does not reconnect and it does not print `[RECONNECTING]`. A microphone change mutes capture for 0.6 seconds so a Bluetooth headset pop is not sent as speech. If no call is active, the choice is saved and the next connect uses it.
+- Clicking the device that is already selected still does nothing.
+
+## Verification
+
+```powershell
+Set-Location C:\jarvis-win; .\.venv\Scripts\python.exe .\brick8_workers.py --check-only
+```
+
+Exit code 0. The check ends with `[CHECK] Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A passed.` It confirmed a mic switch closes only the old mic stream, a speaker switch closes only the old speaker stream, a failed switch reopens the previous device, and an active router hot-swaps without printing `[RECONNECTING]` or cancelling the session. The JSON traceback and the `WinError 216` traceback are the existing bad-workers-file test and the bad-exe test.
+
+## Next step
+
+Launch with `launch_jarvis.bat`. While J.A.R.V.I.S. is on the call, change Microphone and Speaker from the tray and confirm the call stays up. Review `git status` and commit when you are ready.

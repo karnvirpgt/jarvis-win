@@ -1,16 +1,21 @@
 """Brick 8: async coding workers on the Brick 7 daily driver. Earlier brick files stay untouched."""
 import asyncio, io, json, os, re, shutil, subprocess, sys, tempfile, threading, time, traceback, winreg
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+import audio_devices
 import brick4_jarvis as b4
 import brick5a_power as b5
 import brick5b_tray as b5b
 import brick6_resilient as b6
 import brick7_memory as b7
-from brick3_voice import load_settings, require_mme
+from dotenv import load_dotenv
+import numpy as np
+from google import genai
+from google.genai import types
 ROOT, LOG_DIR = Path(__file__).resolve().parent, Path(__file__).resolve().parent / "logs"
 MAX_CONCURRENT, WORKER_TIMEOUT_S, TAIL = 2, 300, 3000
 WORKERS_FILE = ROOT / "workers.json"
+AUDIO_CONFIG = ROOT / "audio_config.json"
 _LIVE, _ASK, _DISPATCH, _CONFIRM = {"session": None}, b5.Brain.ask, b5.dispatch, b5.confirm_pending_action
 _RULES = " Worker tools list_workers, worker_status, stop_worker, and inspect_cli_worker are Tier 1 and run now. start_coding_worker and register_worker are Tier 2. If the user asks for a worker that list_workers does not show, call inspect_cli_worker first, read its real flags, then offer register_worker. On PENDING_APPROVAL, ask for Confirm or Cancel and do not say it started. On a later reply, call confirm_pending_action. Never run a third worker while two are active. Never aim a worker at C:\\Windows, Program Files, System32, a drive root, .env, credentials, or a destructive OS command. Never put secrets in workers.json. Double-Esc stops speech and PowerShell only. Stop workers with stop_worker."
 STATIC_BLOCK = {"type": "text", "text": b7.STATIC_BLOCK["text"] + _RULES, "cache_control": {"type": "ephemeral"}}  # block 2 stays uncached
@@ -344,26 +349,503 @@ async def _recv(session, gate, status, brain, tasks):
     try: await b5.recv(session, gate, status, brain, tasks)
     finally:
         if _LIVE["session"] is session: _LIVE["session"] = None
-def _arm(): b5._arm_voice(); b4.recv = _recv
+class WarmupGate(b5.KillGate):
+    """Drop mic audio for 0.8s after the capture callback first runs.
+
+    brick4 constructs the gate before the Live WebSocket connects, so a
+    deadline set in __init__ can expire during the handshake. The window
+    starts on the first drop_mic() call, which is the open microphone.
+    """
+
+    def __init__(self, enabled):
+        super().__init__(enabled)
+        self._warmup_until = None
+
+    def drop_mic(self):
+        now = time.monotonic()
+        if self._warmup_until is None:
+            self._warmup_until = now + 0.8
+        if now < self._warmup_until:
+            return True
+        return super().drop_mic()
+
+    def trigger_warmup(self, seconds=0.6):
+        """Mute the mic briefly while a new capture device opens."""
+        self._warmup_until = time.monotonic() + float(seconds)
+
+def _arm():
+    b5._arm_voice()
+    b4.Gate = WarmupGate
+    b4.recv = _recv
 def _open_logs():
     try: LOG_DIR.mkdir(parents=True, exist_ok=True); os.startfile(os.fspath(LOG_DIR))
     except Exception: traceback.print_exc()
+def _is_selected(state, kind, device_id):
+    with state.lock:
+        current = getattr(state, "mic_id" if kind == "mic" else "speaker_id", None)
+    return current == device_id
+def _select_audio(state, kind, device_id, device_name):
+    with state.lock:
+        current = state.mic_id if kind == "mic" else state.speaker_id
+        if current == device_id:
+            return
+        if kind == "mic":
+            state.mic_id = device_id
+            state.mic_name = device_name
+        else:
+            state.speaker_id = device_id
+            state.speaker_name = device_name
+        mic_name = state.mic_name
+        speaker_name = state.speaker_name
+        router = getattr(state, "router", None)
+    audio_devices.save_audio_config(AUDIO_CONFIG, mic_name, speaker_name)
+    label = "Mic" if kind == "mic" else "Speaker"
+    print(f"[AUDIO] {label} -> {device_name}")
+    icon = getattr(state, "icon", None)
+    refresh = getattr(icon, "update_menu", None)
+    if refresh is not None:
+        try:
+            refresh()
+        except Exception:
+            traceback.print_exc()
+    # The Live socket stays up. Swap one stream, or let the next connect use the saved id.
+    if router is None:
+        return
+    if kind == "mic":
+        gate = b5.HOST.gate
+        if gate is not None and not gate.closed:
+            gate.trigger_warmup(0.6)
+        router.switch_mic(device_id)
+        return
+    router.switch_speaker(device_id)
+def _device_item(state, kind, device):
+    device_id, device_name = device["id"], device["name"]
+    def choose(_icon, _item):
+        _select_audio(state, kind, device_id, device_name)
+    def checked(_item):
+        return _is_selected(state, kind, device_id)
+    return b5b.pystray.MenuItem(device_name, choose, checked=checked, radio=True)
+def _device_submenu(state, kind):
+    def items():
+        listed = audio_devices.list_mme_devices("input" if kind == "mic" else "output")
+        for device in listed:
+            yield _device_item(state, kind, device)
+    return b5b.pystray.Menu(items)
 def _menu(state):
     items, item = list(b7._menu(state).items), b5b.pystray.MenuItem
+    insert_at = 0
+    for index, entry in enumerate(items):
+        if str(entry.text).startswith("Audio Mode:"):
+            insert_at = index + 1
+    items[insert_at:insert_at] = [
+        item("Microphone", _device_submenu(state, "mic")),
+        item("Speaker", _device_submenu(state, "speaker")),
+    ]
     items.insert(-1, item(lambda _i: f"Stop All Workers ({MGR.running()} running)", lambda: MGR.stop("all")))
     items.insert(-1, item("Open Worker Logs Folder", lambda: _open_logs()))
     return b5b.pystray.Menu(*items)
+async def _run_live(state, key, model, guard, brain):
+    """One Gemini Live call. Device changes swap streams and keep this socket."""
+    loop = asyncio.get_running_loop()
+    b5.HOST.loop = loop
+    tasks = set()
+    mic_q = asyncio.Queue(maxsize=b4.MIC_QUEUE_MAX)
+    gate = WarmupGate(guard)
+    status = {"now": ""}
+    router = None
+
+    def on_mic(indata, frames, time_info, sd_status):
+        if sd_status:
+            print(f"[MIC] {sd_status}")
+        if gate.closed or gate.drop_mic():
+            return
+        try:
+            loop.call_soon_threadsafe(b4.enqueue, mic_q, indata.tobytes())
+        except RuntimeError:
+            traceback.print_exc()
+
+    def on_speaker(outdata, frames, time_info, sd_status):
+        if sd_status:
+            print(f"[SPEAKER] {sd_status}")
+        outdata[:] = np.frombuffer(gate.take(frames * 2), dtype=np.int16).reshape(-1, 1)
+
+    try:
+        client = genai.Client(api_key=key, http_options=types.HttpOptions(api_version="v1beta"))
+        config = types.LiveConnectConfig(
+            response_modalities=[types.Modality.AUDIO],
+            system_instruction=b4.PERSONA,
+            tools=[b4.VOICE_TOOL],
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+        )
+        async with client.aio.live.connect(model=model, config=config) as session:
+            print("[CONNECTED]")
+            try:
+                with state.lock:
+                    router = audio_devices.AudioRouter(
+                        state.mic_id, state.speaker_id, on_mic, on_speaker,
+                    )
+                    state.router = router
+                router.start()
+                b4.mark(status, "LISTENING")
+                await asyncio.gather(
+                    b4.send_mic(session, mic_q),
+                    _recv(session, gate, status, brain, tasks),
+                )
+            finally:
+                gate.closed = True
+                for task in list(tasks):
+                    task.cancel()
+                with state.lock:
+                    if getattr(state, "router", None) is router:
+                        state.router = None
+                if router is not None:
+                    router.close()
+    finally:
+        b5.HOST.loop = None
+        b5.HOST.gate = None
+        b5.HOST.status = None
+        b5.HOST.tasks = set()
+
+def _voice(state, key, model, brain):
+    def run(guard, same):
+        asyncio.run(_run_live(state, key, model, guard, same))
+    try:
+        b6._loop(state, run, brain)
+    finally:
+        print("[VOICE STOPPED]")
 def _join_workers():
     MGR.stop("all"); [job.thread.join(timeout=3) for job in list(MGR.jobs.values()) if job.thread not in (None, threading.current_thread())]
 def _stamp(path): return path.stat().st_mtime_ns if path.exists() else None
 def _names(): return [name for name, _spec, _exe in _scan()]
+def _put_env(name, value):
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+def _audio_self_check(root):
+    global AUDIO_CONFIG, _run_live
+    folder = root / "audio"
+    folder.mkdir()
+    real_audio = ROOT / "audio_config.json"
+    before = _stamp(real_audio)
+    saved_query = audio_devices.sd.query_devices
+    saved_hosts = audio_devices.sd.query_hostapis
+    saved_default = audio_devices._default_device_id
+    saved_replace = audio_devices.os.replace
+    saved_mic = os.environ.get("MIC_DEVICE_ID")
+    saved_speaker = os.environ.get("SPEAKER_DEVICE_ID")
+    saved_run, saved_loop, saved_live = b5.run, b6._loop, _run_live
+    saved_config, saved_host_loop = AUDIO_CONFIG, b5.HOST.loop
+    devices = [
+        {"name": "WASAPI Mic", "index": 0, "hostapi": 1, "max_input_channels": 2, "max_output_channels": 0},
+        {"name": "USB Condenser", "index": 1, "hostapi": 0, "max_input_channels": 1, "max_output_channels": 0},
+        {"name": "Headset Mic", "index": 2, "hostapi": 0, "max_input_channels": 2, "max_output_channels": 0},
+        {"name": "WASAPI Speaker", "index": 3, "hostapi": 1, "max_input_channels": 0, "max_output_channels": 2},
+        {"name": "Headphones", "index": 4, "hostapi": 0, "max_input_channels": 0, "max_output_channels": 2},
+        {"name": "Speakers", "index": 5, "hostapi": 0, "max_input_channels": 0, "max_output_channels": 2},
+        {"name": "MME Idle", "index": 6, "hostapi": 0, "max_input_channels": 0, "max_output_channels": 0},
+        {"name": "Microsoft Sound Mapper - Input", "index": 7, "hostapi": 0, "max_input_channels": 2, "max_output_channels": 0},
+        {"name": "Microsoft Sound Mapper - Output", "index": 8, "hostapi": 0, "max_input_channels": 0, "max_output_channels": 2},
+    ]
+    apis = (
+        {"name": "Windows MME", "devices": [1, 2, 4, 5, 7, 8], "default_input_device": 1, "default_output_device": 4},
+        {"name": "Windows WASAPI", "devices": [0, 3], "default_input_device": 0, "default_output_device": 3},
+    )
+    fake = {"devices": devices, "apis": apis, "default": {"input": 0, "output": 3}}
+    def query_devices(device=None, kind=None):
+        if device is not None or kind is not None:
+            raise AssertionError("device listing must call query_devices() with no arguments")
+        return fake["devices"]
+    def query_hostapis(index=None):
+        if index is None:
+            return fake["apis"]
+        return fake["apis"][index]
+    def default_device_id(kind):
+        return fake["default"][kind]
+    try:
+        audio_devices.sd.query_devices = query_devices
+        audio_devices.sd.query_hostapis = query_hostapis
+        audio_devices._default_device_id = default_device_id
+        listed_in = [item["name"] for item in audio_devices.list_mme_devices("input")]
+        listed_out = [item["name"] for item in audio_devices.list_mme_devices("output")]
+        assert listed_in == ["USB Condenser", "Headset Mic"]
+        assert listed_out == ["Headphones", "Speakers"]
+        assert "Microsoft Sound Mapper - Input" not in listed_in
+        assert "Microsoft Sound Mapper - Output" not in listed_out
+        held_devices = fake["devices"]
+        fake["devices"] = [devices[-2], devices[-1]]
+        assert [item["name"] for item in audio_devices.list_mme_devices("input")] == ["Microsoft Sound Mapper - Input"]
+        assert [item["name"] for item in audio_devices.list_mme_devices("output")] == ["Microsoft Sound Mapper - Output"]
+        fake["devices"] = held_devices
+        target = folder / "audio_config.json"
+        _put_env("MIC_DEVICE_ID", "1")
+        _put_env("SPEAKER_DEVICE_ID", "4")
+        audio_devices.save_audio_config(target, "Headset Mic", "Speakers")
+        assert audio_devices.resolve_devices(target) == (2, "Headset Mic", 5, "Speakers")
+        audio_devices.save_audio_config(target, "Gone Mic", "Gone Speaker")
+        _put_env("MIC_DEVICE_ID", "2")
+        _put_env("SPEAKER_DEVICE_ID", "3")
+        assert audio_devices.resolve_devices(target) == (2, "Headset Mic", 4, "Headphones")
+        target.unlink()
+        _put_env("MIC_DEVICE_ID", None)
+        _put_env("SPEAKER_DEVICE_ID", None)
+        fake["default"] = {"input": 1, "output": 4}
+        assert audio_devices.resolve_devices(target) == (1, "USB Condenser", 4, "Headphones")
+        _put_env("MIC_DEVICE_ID", "2")
+        assert audio_devices.resolve_devices(target) == (2, "Headset Mic", 4, "Headphones")
+        fake["devices"] = [devices[0], devices[3]]
+        try:
+            audio_devices.resolve_devices(target)
+            raise AssertionError("WASAPI-only devices must fail")
+        except RuntimeError as exc:
+            assert "MME" in str(exc) and "microphone" in str(exc).lower()
+        fake["devices"] = [devices[1]]
+        try:
+            audio_devices.resolve_devices(target)
+            raise AssertionError("missing MME output must fail")
+        except RuntimeError as exc:
+            assert "MME" in str(exc) and "speaker" in str(exc).lower()
+        fake["devices"] = devices
+        replaced = []
+        def spy_replace(src, dst):
+            replaced.append((Path(src).name, Path(dst).name))
+            return saved_replace(src, dst)
+        audio_devices.os.replace = spy_replace
+        audio_devices.save_audio_config(target, "Headset Mic", "Speakers")
+        audio_devices.os.replace = saved_replace
+        assert replaced == [("audio_config.json.tmp", "audio_config.json")]
+        assert not target.with_name(target.name + ".tmp").exists()
+        assert json.loads(target.read_text(encoding="utf-8")) == {"mic_name": "Headset Mic", "speaker_name": "Speakers"}
+        audio_devices.sd.query_devices = saved_query
+        audio_devices.sd.query_hostapis = saved_hosts
+        audio_devices._default_device_id = saved_default
+        _put_env("MIC_DEVICE_ID", saved_mic)
+        _put_env("SPEAKER_DEVICE_ID", saved_speaker)
+        mics = audio_devices.list_mme_devices("input")
+        speakers = audio_devices.list_mme_devices("output")
+        assert mics and speakers
+        live = folder / "live-audio.json"
+        audio_devices.save_audio_config(live, mics[-1]["name"], speakers[-1]["name"])
+        assert audio_devices.resolve_devices(live) == (mics[-1]["id"], mics[-1]["name"], speakers[-1]["id"], speakers[-1]["name"])
+        audio_devices.save_audio_config(live, "missing-mic-name", "missing-speaker-name")
+        fallback = audio_devices.resolve_devices(live)
+        assert fallback[0] in {item["id"] for item in mics} and fallback[1] != "missing-mic-name"
+        assert fallback[2] in {item["id"] for item in speakers} and fallback[3] != "missing-speaker-name"
+        state = b6._state(True)
+        with state.lock:
+            state.mic_id, state.mic_name = mics[0]["id"], mics[0]["name"]
+            state.speaker_id, state.speaker_name = speakers[0]["id"], speakers[0]["name"]
+            state.guard = True
+        menu_items = list(_menu(state).items)
+        assert [entry.text for entry in menu_items].index("Microphone") == 4
+        assert [entry.text for entry in menu_items].index("Speaker") == 5
+        mic_rows = list(menu_items[4].submenu.items)
+        speaker_rows = list(menu_items[5].submenu.items)
+        assert [row.text for row in mic_rows] == [item["name"] for item in mics]
+        assert [row.text for row in speaker_rows] == [item["name"] for item in speakers]
+        assert [row.checked for row in mic_rows] == [item["id"] == mics[0]["id"] for item in mics]
+        assert [row.checked for row in speaker_rows] == [item["id"] == speakers[0]["id"] for item in speakers]
+        assert all(row.radio for row in mic_rows) and all(row.radio for row in speaker_rows)
+        AUDIO_CONFIG = folder / "clicked.json"
+        class Icon:
+            def __init__(self):
+                self.refreshed = 0
+            def update_menu(self):
+                self.refreshed += 1
+        state.icon = Icon()
+        b5.HOST.loop = None
+        picked = mics[-1]
+        heard = speakers[-1]
+        same = io.StringIO()
+        with redirect_stdout(same):
+            _select_audio(state, "mic", mics[0]["id"], mics[0]["name"])
+            _select_audio(state, "speaker", speakers[0]["id"], speakers[0]["name"])
+        assert "[RECONNECTING]" not in same.getvalue()
+        assert not AUDIO_CONFIG.exists()
+        assert state.icon.refreshed == 0
+        out = io.StringIO()
+        with redirect_stdout(out):
+            _select_audio(state, "mic", picked["id"], picked["name"])
+            _select_audio(state, "speaker", heard["id"], heard["name"])
+        text = out.getvalue()
+        assert f"[AUDIO] Mic -> {picked['name']}" in text and f"[AUDIO] Speaker -> {heard['name']}" in text
+        assert "[RECONNECTING]" not in text and state.phase != "RECONNECTING" and state.guard is True
+        with state.lock:
+            assert state.mic_id == picked["id"] and state.mic_name == picked["name"]
+            assert state.speaker_id == heard["id"] and state.speaker_name == heard["name"]
+        saved = json.loads(AUDIO_CONFIG.read_text(encoding="utf-8"))
+        assert saved == {"mic_name": picked["name"], "speaker_name": heard["name"]}
+        assert state.icon.refreshed == 2 and not (folder / "clicked.json.tmp").exists()
+        written = AUDIO_CONFIG.read_bytes()
+        repeat = io.StringIO()
+        with redirect_stdout(repeat):
+            _select_audio(state, "mic", picked["id"], picked["name"])
+            _select_audio(state, "speaker", heard["id"], heard["name"])
+        assert "[RECONNECTING]" not in repeat.getvalue()
+        assert AUDIO_CONFIG.read_bytes() == written
+        assert state.icon.refreshed == 2
+        made = []
+        class FakeStream:
+            def __init__(self, kind, device_id, callback, fail):
+                self.kind, self.device_id, self.callback, self.fail = kind, device_id, callback, fail
+                self.started = self.stopped = self.closed = False
+            def start(self):
+                if self.fail:
+                    raise RuntimeError(f"cannot open {self.kind} {self.device_id}")
+                self.started = True
+            def stop(self):
+                self.stopped = True
+            def close(self):
+                self.closed = True
+        def factory(kind, device_id, callback):
+            stream = FakeStream(kind, device_id, callback, fail=(kind == "input" and device_id == 99))
+            made.append(stream)
+            return stream
+        on_mic, on_speaker = lambda *_a: None, lambda *_a: None
+        router = audio_devices.AudioRouter(1, 4, on_mic, on_speaker, stream_factory=factory)
+        router.start()
+        router.switch_mic(2)
+        assert made[0].stopped and made[0].closed
+        assert made[1].started and not made[1].stopped and not made[1].closed
+        assert made[2].device_id == 2 and made[2].started and made[2].callback is on_mic
+        router.switch_speaker(5)
+        assert made[2].started and not made[2].stopped and not made[2].closed
+        assert made[1].stopped and made[1].closed
+        assert made[3].device_id == 5 and made[3].started and made[3].callback is on_speaker
+        failed = io.StringIO()
+        with redirect_stderr(failed):
+            router.switch_mic(99)
+        assert "RuntimeError" in failed.getvalue()
+        assert made[2].stopped and made[2].closed
+        assert made[4].device_id == 99 and made[4].closed and not made[4].started
+        assert made[5].device_id == 2 and made[5].started and made[5].callback is on_mic
+        assert made[3].started and not made[3].stopped and not made[3].closed
+        assert router.mic_id == 2 and router.speaker_id == 5
+        router.close()
+        assert made[5].stopped and made[5].closed and made[3].stopped and made[3].closed
+        router.close()
+        seen = []
+        class Stub:
+            def start(self):
+                self.started = True
+            def stop(self):
+                self.stopped = True
+            def close(self):
+                self.closed = True
+        def spy_input(**kwargs):
+            seen.append(("input", kwargs))
+            return Stub()
+        def spy_output(**kwargs):
+            seen.append(("output", kwargs))
+            return Stub()
+        saved_input, saved_output = audio_devices.sd.InputStream, audio_devices.sd.OutputStream
+        audio_devices.sd.InputStream, audio_devices.sd.OutputStream = spy_input, spy_output
+        try:
+            bare = audio_devices.AudioRouter(3, 6, on_mic, on_speaker)
+            bare.start()
+            bare.close()
+        finally:
+            audio_devices.sd.InputStream, audio_devices.sd.OutputStream = saved_input, saved_output
+        assert seen[0][1]["device"] == 3 and seen[0][1]["samplerate"] == 16000
+        assert seen[0][1]["channels"] == 1 and seen[0][1]["dtype"] == "int16" and seen[0][1]["blocksize"] == 1600
+        assert seen[1][1]["device"] == 6 and seen[1][1]["samplerate"] == 24000 and seen[1][1]["blocksize"] == 2400
+        assert "sd._terminate" not in Path(audio_devices.__file__).read_text(encoding="utf-8")
+        class HotRouter:
+            def __init__(self):
+                self.mics, self.speakers = [], []
+            def switch_mic(self, device_id):
+                self.mics.append(device_id)
+            def switch_speaker(self, device_id):
+                self.speakers.append(device_id)
+        class HotLoop:
+            def __init__(self):
+                self.calls = []
+            def is_running(self):
+                return True
+            def call_soon_threadsafe(self, fn, *args):
+                self.calls.append(fn)
+        class HotGate:
+            def __init__(self):
+                self.closed, self.warmups = False, []
+            def trigger_warmup(self, seconds=0.6):
+                self.warmups.append(seconds)
+        hot_router, hot_loop, hot_gate = HotRouter(), HotLoop(), HotGate()
+        saved_gate, saved_tasks, sentinel = b5.HOST.gate, b5.HOST.tasks, object()
+        b5.HOST.gate, b5.HOST.loop, b5.HOST.tasks = hot_gate, hot_loop, {sentinel}
+        state.router, state.phase, state.force = hot_router, "LISTENING", False
+        mic_alt = next((item for item in mics if item["id"] != state.mic_id), {"id": state.mic_id + 1, "name": "Alt Mic"})
+        spk_alt = next((item for item in speakers if item["id"] != state.speaker_id), {"id": state.speaker_id + 1, "name": "Alt Speaker"})
+        try:
+            hot_out = io.StringIO()
+            with redirect_stdout(hot_out):
+                _select_audio(state, "mic", mic_alt["id"], mic_alt["name"])
+                _select_audio(state, "speaker", spk_alt["id"], spk_alt["name"])
+            assert "[RECONNECTING]" not in hot_out.getvalue() and not hot_loop.calls
+            assert state.phase == "LISTENING" and state.force is False and not state.quitting
+            assert sentinel in b5.HOST.tasks and b5.HOST.tasks == {sentinel}
+            assert hot_router.mics == [mic_alt["id"]] and hot_router.speakers == [spk_alt["id"]]
+            assert hot_gate.warmups == [0.6]
+        finally:
+            state.router = None
+            b5.HOST.gate, b5.HOST.tasks, b5.HOST.loop = saved_gate, saved_tasks, None
+        captured = {}
+        async def fake_live(live_state, key, model, guard, brain):
+            with live_state.lock:
+                captured["ids"] = (live_state.mic_id, live_state.speaker_id)
+            captured["guard"] = guard
+        def once(live_state, run, brain, now=None, pause=None):
+            run(True, brain)
+        _run_live, b6._loop = fake_live, once
+        with state.lock:
+            state.mic_id, state.speaker_id = picked["id"], heard["id"]
+        with redirect_stdout(io.StringIO()):
+            _voice(state, "key", "model", object())
+        assert captured["ids"] == (picked["id"], heard["id"]) and captured["guard"] is True
+        with state.lock:
+            state.mic_id, state.speaker_id = mics[0]["id"], speakers[0]["id"]
+        with redirect_stdout(io.StringIO()):
+            _voice(state, "key", "model", object())
+        assert captured["ids"] == (mics[0]["id"], speakers[0]["id"])
+        saved_b4 = {
+            name: getattr(b4, name)
+            for name in ("PERSONA", "VOICE_TOOL", "Gate", "handle_tools", "recv", "mark")
+        }
+        saved_host_gate = b5.HOST.gate
+        try:
+            _arm()
+            assert b4.Gate is WarmupGate
+            gate = WarmupGate(True)
+            assert gate._warmup_until is None
+            assert gate.drop_mic() is True
+            assert gate._warmup_until is not None and time.monotonic() < gate._warmup_until
+            gate._warmup_until = time.monotonic() - 1
+            assert gate.drop_mic() is False
+            gate.trigger_warmup(0.6)
+            assert gate.drop_mic() is True and time.monotonic() < gate._warmup_until
+        finally:
+            for name, value in saved_b4.items():
+                setattr(b4, name, value)
+            b5.HOST.gate = saved_host_gate
+    finally:
+        audio_devices.sd.query_devices = saved_query
+        audio_devices.sd.query_hostapis = saved_hosts
+        audio_devices._default_device_id = saved_default
+        audio_devices.os.replace = saved_replace
+        b5.run, b6._loop, _run_live = saved_run, saved_loop, saved_live
+        b5.HOST.loop = saved_host_loop
+        AUDIO_CONFIG = saved_config
+        _put_env("MIC_DEVICE_ID", saved_mic)
+        _put_env("SPEAKER_DEVICE_ID", saved_speaker)
+        assert _stamp(real_audio) == before
 def _self_check():
-    global WORKERS_FILE, _ASK
+    global WORKERS_FILE, _ASK, AUDIO_CONFIG
     root, store = Path(tempfile.mkdtemp(prefix="jarvis8-")), None
     real = {name: _stamp(b7.MEMORY_DIR / name) for name in ("jarvis_memory.db", "MEMORY.md")}
     saved = {name: getattr(b5, name) for name in ("PERSONA", "TOOLS", "dispatch", "confirm_pending_action", "BRAIN_SYSTEM")}
     saved_ask, saved_store, saved_file, saved_path, opened = b5.Brain.ask, b7.STORE, WORKERS_FILE, os.environ.get("PATH", ""), None
     saved_inner, real_workers = _ASK, _stamp(saved_file)
+    saved_audio, real_audio = AUDIO_CONFIG, _stamp(ROOT / "audio_config.json")
     try:
         assert MAX_CONCURRENT == 2 and WORKER_TIMEOUT_S == 300 and ROOT == Path(__file__).resolve().parent
         assert ("C:" + "\\jarvis-win") not in Path(__file__).read_text(encoding="utf-8")
@@ -485,8 +967,9 @@ def _self_check():
         assert b5.confirm_pending_action("approve").startswith("Registered jb8reg") and b5.HOST.pending is None
         assert json.loads(WORKERS_FILE.read_text(encoding="utf-8"))["jb8reg"] == {"cmd": "jb8reg", "args": ["--go", "{task}"]} and "jb8reg" in _names()
         texts = [item.text for item in _menu(b6._state(True)).items]
-        assert len(texts) == 11 and texts[-3].startswith("Stop All Workers (") and texts[-2] == "Open Worker Logs Folder" and texts[-1] == "Exit J.A.R.V.I.S."
-        assert {"Toggle Voice (Ctrl+Shift+Space)", "Audio Mode: Speakers (Half-Duplex)", "Audio Mode: Headphones (Full-Duplex)", "Reconnect Voice Now", "Kill / Stop Speech (Double-Esc)", "Open Memory File (MEMORY.md)"} <= set(texts)
+        assert len(texts) == 13 and texts[4] == "Microphone" and texts[5] == "Speaker"
+        assert texts[-3].startswith("Stop All Workers (") and texts[-2] == "Open Worker Logs Folder" and texts[-1] == "Exit J.A.R.V.I.S."
+        assert {"Toggle Voice (Ctrl+Shift+Space)", "Audio Mode: Speakers (Half-Duplex)", "Audio Mode: Headphones (Full-Duplex)", "Microphone", "Speaker", "Reconnect Voice Now", "Kill / Stop Speech (Double-Esc)", "Open Memory File (MEMORY.md)"} <= set(texts)
         assert any(text.startswith("Open ") and text.endswith(" Folder") and "Logs" not in text and "Memory" not in text for text in texts)
         proc = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "logs/worker_test.log"], capture_output=True, text=True)
         assert proc.returncode == 0 and proc.stdout.strip() == "logs/worker_test.log", proc.stdout + proc.stderr
@@ -502,8 +985,10 @@ def _self_check():
         _alert(done); assert loop.hit == (_queue_say, (sess, _spoken(done)))
         asyncio.run(_say(sess, "Worker w0001 (grok) done."))
         assert sess.turn_complete is True and sess.turns.role == "user" and sess.turns.parts[0].text.startswith("Worker w0001")
+        _audio_self_check(root)
     finally:
         WORKERS_FILE, os.environ["PATH"], _LIVE["session"], _ASK = saved_file, saved_path, None, saved_inner
+        AUDIO_CONFIG = saved_audio
         if opened is not None: winreg.OpenKey = opened
         _join_workers(); MGR.jobs.clear(); MGR.hooks.clear(); MGR.alerts.clear(); MGR.state, MGR.log_dir = None, LOG_DIR
         if store is not None: store.close()
@@ -511,6 +996,7 @@ def _self_check():
         for name, value in saved.items(): setattr(b5, name, value)
         b5.Brain.ask = saved_ask; b5._reset_host(); shutil.rmtree(root, ignore_errors=True)
         assert {name: _stamp(b7.MEMORY_DIR / name) for name in real} == real and _stamp(saved_file) == real_workers
+        assert _stamp(ROOT / "audio_config.json") == real_audio
 def _close_memory():
     store = b7.STORE
     if store is None: return
@@ -519,17 +1005,39 @@ def _close_memory():
     except Exception: traceback.print_exc()
     store.close()
 def _boot():
-    key, model, mic_id, speaker_id, guard = load_settings()
-    require_mme(mic_id, "Mic", True); require_mme(speaker_id, "Speaker", False)
-    store = b7.MemoryStore(b7.MEMORY_DIR); _install(store); _arm()
-    brain, state = b5.Brain(), b6._state(guard); MGR.state = state; b5._start_kill_switch()
-    print(f"[MODE] {'Half-Duplex, echo guard ON' if guard else 'Full-Duplex, barge-in ON'}\n[MODEL] {model}\n[BRAIN] {brain.model}\n[MEMORY] {'FTS5' if store.fts5 else 'LIKE'} {store.db_path}")
+    load_dotenv(ROOT / ".env")
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    model = os.environ.get("GEMINI_VOICE_MODEL", "").strip()
+    if not key or not model:
+        raise RuntimeError("Set GEMINI_API_KEY and GEMINI_VOICE_MODEL in .env.")
+    flag = os.environ.get("SPEAKER_ECHO_GUARD", "true").strip().lower()
+    guard = flag in {"1", "true", "yes", "on"}
+    mic_id, mic_name, speaker_id, speaker_name = audio_devices.resolve_devices(AUDIO_CONFIG)
+    store = b7.MemoryStore(b7.MEMORY_DIR)
+    _install(store)
+    _arm()
+    brain, state = b5.Brain(), b6._state(guard)
+    with state.lock:
+        state.mic_id = mic_id
+        state.mic_name = mic_name
+        state.speaker_id = speaker_id
+        state.speaker_name = speaker_name
+    MGR.state = state
+    b5._start_kill_switch()
+    mode = "Half-Duplex, echo guard ON" if guard else "Full-Duplex, barge-in ON"
+    memory = "FTS5" if store.fts5 else "LIKE"
+    print(f"[MODE] {mode}\n[MODEL] {model}\n[BRAIN] {brain.model}\n[MEMORY] {memory} {store.db_path}")
     print("[KILL] Esc twice within 450 ms stops speech and PowerShell. It does not stop coding workers.\n[HOTKEY] Ctrl+Shift+Space pauses or resumes the mic.\n[RECONNECT] Live drops wait 2, 4, 8, then 15s. A muted drop waits in STANDBY.")
+    print(f"[AUDIO] Mic -> {mic_name} (ID {mic_id})")
+    print(f"[AUDIO] Speaker -> {speaker_name} (ID {speaker_id})")
     print(f"[WORKERS] {', '.join(MGR.installed()) or 'none'} | max {MAX_CONCURRENT} | logs {LOG_DIR}")
-    state.voice = threading.Thread(target=b6._voice, name="jarvis-voice", daemon=True, args=(state, key, model, mic_id, speaker_id, brain)); state.voice.start()
-    state.hotkeys = b5b.keyboard.GlobalHotKeys({b5b.HOTKEY: lambda: b6.toggle_voice(state, True)}); state.hotkeys.start()
+    state.voice = threading.Thread(target=_voice, name="jarvis-voice", daemon=True, args=(state, key, model, brain))
+    state.voice.start()
+    state.hotkeys = b5b.keyboard.GlobalHotKeys({b5b.HOTKEY: lambda: b6.toggle_voice(state, True)})
+    state.hotkeys.start()
     threading.Thread(target=b6._watch, args=(state,), name="jarvis-icon", daemon=True).start()
-    state.icon = b5b.pystray.Icon("jarvis", b5b.draw_icon(b6._color(state)), b6._status_text(state), _menu(state)); state.icon.run()
+    state.icon = b5b.pystray.Icon("jarvis", b5b.draw_icon(b6._color(state)), b6._status_text(state), _menu(state))
+    state.icon.run()
     return state
 def main():
     argv, state = sys.argv[1:], None
