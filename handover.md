@@ -826,3 +826,96 @@ An earlier run exited 1 at `brick8_workers.py` line 909, because a real `claude.
 ## Next step
 
 Launch with `launch_jarvis.bat` and live-test: a SAFE file write confirmed by saying ਕਨਫਰਮ, a cancel in Hindi, a write into a new folder, `Stop-Process -Name notepad` asking first, and console transcripts. Commit after that passes.
+
+---
+
+# Handover — Brick 10 Stabilization Pass
+
+2026-12-26. Changed `brick9_daily.py` and `jarvis_win_tools.py` only. `brick1_brain.py` through `brick8_workers.py` and `audio_devices.py` were not edited. No packages were installed.
+
+## What changed
+
+- **Brain loop.** `Brain` in `brick9_daily.py` now has its own `ask()`: 4096 output tokens and up to 10 tool rounds. It was 400 and 4, which cut file contents off and produced `Invalid tool arguments` in the 17:48 session log. Prompt caching, usage tracking, the thread lock and redaction are kept.
+- If a reply hits the token limit, none of its tool calls run and the brain returns `BRAIN_OUTPUT_LIMIT: ...`.
+- A stale thinking signature now resends only the failed call, so tools that already ran are not repeated. A long request can no longer erase itself from the 20-message history.
+- **Claude worker.** The verified flag is `--permission-mode acceptEdits` (`claude --help`, version 2.1.358). Brick 9 applies `claude --permission-mode acceptEdits -p {task}` and a 900 second timeout in memory at startup. A `claude` entry in `workers.json` would still override it. Tier 3 path and secret checks are unchanged. The existing flags for codex, gemini, grok, agy and omp were compared with their live help and left alone.
+- **Spoken notices.** One background thread keeps the Windows voice open through ctypes. PowerShell is no longer started for speech. It says "Claude worker finished.", "failed." or "timed out.", and "Turbo mode. Running action." The mic is muted while it speaks and for 0.35 seconds after. Double-Esc stops it. A worker stopped by the owner is not announced.
+- Brick 8's Gemini-spoken worker alert is replaced in memory by a tray popup, because both voices would have talked at once.
+
+## Verification
+
+```powershell
+.\.venv\Scripts\python.exe .\brick9_daily.py --check-only
+```
+
+Exit code 0:
+
+```
+[CHECK] Brick 10 brain loop, worker defaults, and speech queue passed.
+[CHECK] Brick 5A trash uses a temporary destination.
+[CHECK] Brick 9, Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A passed.
+```
+
+The two JSON tracebacks and the `WinError 216` traceback are the expected bad-file and bad-exe tests.
+
+Real runs in a disposable temp folder, not part of `--check-only`:
+
+- A real `claude` worker in FLOW created `proof.txt` containing `brick10-ok` in 11 seconds, exit 0.
+- A real `claude-sonnet-5-6` request wrote a clock page in one 1,035-token tool call. The second call read 3,432 tokens from the prompt cache.
+- The Windows voice started 0.04 seconds after the worker finished. It ran at volume 0, so nobody has heard it yet.
+
+## Known limits
+
+- The TURBO notice no longer delays the action, so the action can finish before the words do. Double-Esc cannot be relied on to catch a TURBO action after hearing the notice.
+- `acceptEdits` approves file edits. Other shell commands, such as running tests or opening an app, can still be refused inside the worker.
+- "Finished" means the CLI exited with code 0. Claude can exit 0 after being refused something, so ask for worker status when the result matters.
+- Notices play on the Windows default speaker, not the speaker picked in the tray.
+
+## Next step
+
+Owner live test with `launch_jarvis.bat`: ask for a full digital clock file, start a Claude worker and listen for the finish notice, run one TURBO action, and confirm J.A.R.V.I.S. does not answer its own notices. Commit after that passes. Bricks 11 to 13 are not started.
+
+---
+
+# Handover — Brick 10 live-test fixes
+
+2026-12-26. Changed `brick9_daily.py` and `jarvis_win_tools.py` only. The owner's live test passed on 2026-12-26 and the owner approved the commit.
+
+## What changed
+
+- **Tray checkmark.** `watch_tray()` rebuilds the tray menu whenever the mode changes, including by voice, timer or Double-Esc.
+- **`open_path` and `close_window`.** Both are `workspace_write` tools: they ask in SAFE and run directly in FLOW and TURBO. Tier 3 checks apply to `open_path`. `close_window` needs one matching title, sends `WM_CLOSE`, and refuses the Windows desktop.
+- `open_path` on a program, script or shortcut (`.exe`, `.bat`, `.py`, `.lnk` and similar) also asks in FLOW, because opening it runs it. This matches the PowerShell rule.
+- **Confirm.** A leading yes word is enough, so "Confirm. Anything you like." works. Refusal words still win. But, wait, why, par, lekin, ruko and kyun hold the action, also in Gurmukhi and Devanagari.
+- **Gemini rules.** It must call `consult_brain` first for mode changes and PC actions, and for every Confirm or Cancel. It must not claim success without a result from that turn.
+- The confirmation text now names the window for `close_window` and `focus_window`.
+
+## Verification
+
+```powershell
+.\.venv\Scripts\python.exe .\brick9_daily.py --check-only
+```
+
+Exit code 0:
+
+```
+[CHECK] Tray refresh, open_path, close_window, and leading Confirm passed.
+[CHECK] Brick 10 brain loop, worker defaults, and speech queue passed.
+[CHECK] Brick 5A trash uses a temporary destination.
+[CHECK] Brick 9, Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A passed.
+```
+
+Real runs, not part of `--check-only`:
+
+- The real Windows tray menu kept its tick on SAFE without the fix and followed TURBO, FLOW and SAFE with it.
+- A throwaway window and an Explorer window were opened and closed. The close request took 0.5 ms. `open_path` took 160 ms, not under 5 ms, because Windows itself takes that long to hand the folder over.
+- Live Gemini, typed text: with the final wording it called the brain on 6 of 6 turns in 3 sessions and claimed no false success. The old wording also behaved in its 3 completed sessions, so the original failure was not reproduced and the rule is not proven to cure it.
+
+## Known limits
+
+- A PowerShell command that starts an app directly, such as `notepad.exe file`, can still block the brain until that app closes. The new tools avoid it for opening files. The cause is in `brick5a_power.py`.
+- "par" also means "on", so "Confirm, desktop par save karo" is held and asks again.
+
+## Next step
+
+Owner live test with `launch_jarvis.bat`: switch to TURBO by voice and check the tray tick, open and close `jarvis_note.txt`, and say "Confirm. Anything you like." to a pending request. This passed. Bricks 11 to 13 are not started.

@@ -7,9 +7,9 @@ from fnmatch import fnmatch
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
-import subprocess
 import tempfile
 import threading
 import time
@@ -186,9 +186,45 @@ def list_windows():
     return "\n".join(title for _, title in _windows()) or "No visible titled windows."
 
 
-def focus_window(title_substring):
+def _match_windows(title_substring):
     query = title_substring.strip().casefold()
-    matches = [(hwnd, title) for hwnd, title in _windows() if query and query in title.casefold()]
+    return [(hwnd, title) for hwnd, title in _windows() if query and query in title.casefold()]
+
+
+def close_window(title_substring):
+    matches = _match_windows(title_substring)
+    if len(matches) != 1:
+        return f"Found {len(matches)} matching windows. Use a unique title."
+    hwnd, title = matches[0]
+    if hwnd == _api(_user, "GetShellWindow", w.HWND)():
+        return "That is the Windows desktop. It cannot be closed."
+    # WM_CLOSE is a request, the same as clicking X. The app may still ask to save.
+    if _api(_user, "PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)(hwnd, 0x0010, 0, 0):
+        return f"Asked {title} to close. It may ask about unsaved work first."
+    return f"Windows refused to close {title}: {c.FormatError(c.get_last_error())}"
+
+
+# Opening one of these runs it instead of showing it.
+_RUNNABLE = set(
+    ".appinstaller .application .appref-ms .appx .bat .chm .cmd .com .cpl .exe .hta .inf .jar .js .jse .lnk "
+    ".msc .msi .msix .msp .pif .ps1 .py .pyc .pyw .pyz .pyzw .reg .scf .scr .sct .url .vbe .vbs .wsc .wsf .wsh".split()
+)
+
+
+def runs_code(path):
+    return Path(path).suffix.lower() in _RUNNABLE | set(os.environ.get("PATHEXT", "").lower().split(os.pathsep))
+
+
+def open_path(path):
+    target = Path(path)
+    if not target.exists():
+        return f"Path not found: {target}"
+    os.startfile(target)
+    return f"Opened {target}."
+
+
+def focus_window(title_substring):
+    matches = _match_windows(title_substring)
     if len(matches) != 1:
         return f"Found {len(matches)} matching windows. Use a unique title."
     hwnd, title = matches[0]
@@ -260,7 +296,7 @@ def _guid(text):
 
 def _hr(code):
     if code < 0:
-        raise OSError(f"Windows Core Audio HRESULT 0x{code & 0xffffffff:08X}")
+        raise OSError(f"Windows COM HRESULT 0x{code & 0xffffffff:08X}")
 
 
 def _com(obj, slot, result, *types):
@@ -439,21 +475,151 @@ def protected(name, args):
     return None
 
 
-def spoken_notice():
-    # SAPI speaks locally and synchronously. No tool arguments enter this command.
-    script = "(New-Object -ComObject SAPI.SpVoice).Speak('Turbo mode. Running action.')"
+class SapiVoice:
+    """The built-in Windows voice (SAPI.SpVoice). Create, use, and close it on one thread."""
+
+    def __init__(self):
+        ptr = c.c_void_p
+        self.ptr = ptr()
+        _hr(_api(_ole, "CoInitializeEx", c.c_long, ptr, w.DWORD)(None, 2))
+        try:
+            cls = _guid("96749377-3391-11D2-9EE3-00C04F797396")
+            iid = _guid("6C44DF74-72B9-4992-A1EC-EF996E0422D4")
+            _hr(_api(_ole, "CoCreateInstance", c.c_long, ptr, ptr, w.DWORD, ptr, c.POINTER(ptr))(
+                cls, None, 23, iid, c.byref(self.ptr)))
+        except BaseException:
+            _api(_ole, "CoUninitialize", None)()
+            raise
+
+    def _speak(self, text, flags):
+        _hr(_com(self.ptr, 20, c.c_long, w.LPCWSTR, w.DWORD, c.c_void_p)(self.ptr, text, flags, None))
+
+    def speak(self, text):
+        # Follow the current Windows default speaker, then speak plain text in the background.
+        _hr(_com(self.ptr, 13, c.c_long, c.c_void_p, w.BOOL)(self.ptr, None, True))
+        self._speak(text, 1 | 16)
+
+    def wait(self, milliseconds):
+        """Return True once speech has finished."""
+        code = _com(self.ptr, 32, c.c_long, w.ULONG)(self.ptr, milliseconds)
+        _hr(code)
+        return code == 0
+
+    def stop(self):
+        self._speak(None, 1 | 2)
+
+    def close(self):
+        _com(self.ptr, 2, w.ULONG)(self.ptr)
+        _api(_ole, "CoUninitialize", None)()
+
+
+class Speaker:
+    """Speaks short notices from a queue on one background thread. Callers never wait."""
+
+    LIMIT_S = 8
+
+    def __init__(self, voice=SapiVoice):
+        self.voice, self.queue, self.lock = voice, queue.Queue(), threading.Lock()
+        self.waiting, self.thread, self.error = set(), None, None
+
+    def start(self):
+        with self.lock:
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, name="jarvis-speech", daemon=True)
+                self.thread.start()
+
+    def say(self, text):
+        self.start()
+        with self.lock:
+            if self.error:
+                raise RuntimeError("Windows speech is unavailable.") from self.error
+            # A burst of actions needs one waiting copy of a notice, not a backlog.
+            if text not in self.waiting:
+                self.waiting.add(text)
+                self.queue.put((text, b5.HOST.generation))
+
+    def close(self):
+        if self.thread is not None:
+            self.queue.put(None)
+            self.thread.join(timeout=2)
+
+    def _run(self):
+        try:
+            voice = self.voice()
+        except Exception as exc:
+            traceback.print_exc()
+            with self.lock:
+                self.error = exc
+            return
+        try:
+            while (item := self.queue.get()) is not None:
+                text, generation = item
+                with self.lock:
+                    self.waiting.discard(text)
+                try:
+                    self._play(voice, text, generation)
+                except Exception:
+                    traceback.print_exc()
+        finally:
+            voice.close()
+
+    def _play(self, voice, text, generation):
+        if b5.HOST.generation != generation:
+            return  # Double-Esc was pressed after this was queued.
+        deadline = time.monotonic() + self.LIMIT_S
+        try:
+            _mute_mic(0.6)
+            voice.speak(text)
+            while not voice.wait(100):
+                if b5.HOST.generation != generation:
+                    voice.stop()
+                    return
+                if time.monotonic() > deadline:
+                    voice.stop()
+                    raise TimeoutError(f"Speech ran past {self.LIMIT_S} seconds: {text}")
+                _mute_mic(0.6)
+        finally:
+            _mute_mic(0.35)
+
+
+def _mute_mic(seconds):
+    # Read the gate each time, because a reconnect replaces it.
     gate = b5.HOST.gate
     if gate is not None:
-        gate.trigger_warmup(9)
-    try:
-        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                   check=True, timeout=8, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
-    finally:
-        if gate is not None:
-            gate.trigger_warmup(0.35)
+        gate.trigger_warmup(seconds)
 
 
+SPEAKER = Speaker()
+_WORKER_OUTCOME = {"done": "finished", "failed": "failed", "timeout": "timed out"}
+
+
+def spoken_notice(speaker=SPEAKER):
+    speaker.say("Turbo mode. Running action.")
+
+
+def worker_notice(job, speaker=SPEAKER):
+    # A worker the user stopped is not announced.
+    if outcome := _WORKER_OUTCOME.get(job.status):
+        speaker.say(f"{job.engine.capitalize()} worker {outcome}.")
+
+
+def worker_popup(job):
+    """Replaces Brick 8's Gemini alert, which would talk over worker_notice. Keeps the tray popup."""
+    line = f"Worker {job.job_id} ({job.engine}) {job.status}."
+    if job.status != "done" and (error := legacy._snippet(job.tail)):
+        line += f" Error: {error}"
+    legacy._tray(legacy.MGR.state, line)
+
+
+# Checked against `claude --help` 2.1.358: --permission-mode accepts "acceptEdits".
+CLAUDE_WORKER_ARGS = ["--permission-mode", "acceptEdits", "-p", "{task}"]
+WORKER_TIMEOUT_S = 900
+
+
+def apply_worker_defaults():
+    """Adjust Brick 8's worker settings in memory. An entry in workers.json still wins."""
+    legacy._BUILTIN["claude"] = {**legacy._BUILTIN["claude"], "args": list(CLAUDE_WORKER_ARGS)}
+    legacy.WORKER_TIMEOUT_S = WORKER_TIMEOUT_S
 
 
 def escape_listener(registry):
@@ -526,7 +692,7 @@ def load_config(root):
 
 
 def watch_tray(state, registry, status):
-    last_title, last_guard = None, None
+    last_title, last_guard, last_mode = None, None, None
     while not state.quitting:
         try:
             guard = state.guard
@@ -537,6 +703,11 @@ def watch_tray(state, registry, status):
             if guard != last_guard:
                 registry.logger.write("MODE", audio="Speakers" if guard else "Headphones")
                 last_guard = guard
+            mode = registry.mode
+            if mode != last_mode:
+                # Windows shows a prebuilt menu, so a voice or timer change needs a rebuild.
+                last_mode = mode
+                state.icon.update_menu()
         except Exception:
             traceback.print_exc()
         time.sleep(0.2)
