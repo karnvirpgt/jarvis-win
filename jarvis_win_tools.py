@@ -160,7 +160,15 @@ def _api(dll, name, result, *args):
 _user = c.WinDLL("user32", use_last_error=True)
 _kernel = c.WinDLL("kernel32", use_last_error=True)
 _ole = c.WinDLL("ole32", use_last_error=True)
+_dwm = c.WinDLL("dwmapi")
 _enum_callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+
+
+def _cloaked(hwnd):
+    """True for ghosts such as a suspended Settings app, which Windows calls visible but never draws."""
+    state = w.DWORD()
+    read = _api(_dwm, "DwmGetWindowAttribute", c.c_long, w.HWND, w.DWORD, c.c_void_p, w.DWORD)
+    return read(hwnd, 14, c.byref(state), c.sizeof(state)) == 0 and state.value != 0
 
 
 def _windows():
@@ -171,7 +179,7 @@ def _windows():
 
     @_enum_callback
     def visit(hwnd, _):
-        if visible(hwnd) and (size := length(hwnd)):
+        if visible(hwnd) and (size := length(hwnd)) and not _cloaked(hwnd):
             buffer = c.create_unicode_buffer(size + 1)
             if title(hwnd, buffer, len(buffer)):
                 windows.append((hwnd, buffer.value))
@@ -191,13 +199,26 @@ def _match_windows(title_substring):
     return [(hwnd, title) for hwnd, title in _windows() if query and query in title.casefold()]
 
 
-def close_window(title_substring):
+def _one_window(title_substring):
+    """Return (hwnd, title) for the only match, or (None, reason). A full exact title beats partial ones."""
     matches = _match_windows(title_substring)
-    if len(matches) != 1:
-        return f"Found {len(matches)} matching windows. Use a unique title."
-    hwnd, title = matches[0]
-    if hwnd == _api(_user, "GetShellWindow", w.HWND)():
-        return "That is the Windows desktop. It cannot be closed."
+    exact = [match for match in matches if match[1].casefold() == title_substring.strip().casefold()]
+    if len(exact) == 1:
+        matches = exact
+    if not matches:
+        return None, "Found 0 matching windows. Use list_windows to see the open titles."
+    if len(matches) > 1:
+        titles = "\n".join(title for _, title in matches)
+        return None, f"Found {len(matches)} matching windows. Use one of these exact titles:\n{titles}"
+    if matches[0][0] == _api(_user, "GetShellWindow", w.HWND)():
+        return None, "That is the Windows desktop, not an app window. Nothing was changed."
+    return matches[0]
+
+
+def close_window(title_substring):
+    hwnd, title = _one_window(title_substring)
+    if hwnd is None:
+        return title
     # WM_CLOSE is a request, the same as clicking X. The app may still ask to save.
     if _api(_user, "PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)(hwnd, 0x0010, 0, 0):
         return f"Asked {title} to close. It may ask about unsaved work first."
@@ -223,16 +244,105 @@ def open_path(path):
     return f"Opened {target}."
 
 
+def _foreground():
+    return _api(_user, "GetForegroundWindow", w.HWND)()
+
+
+def get_active_window():
+    hwnd = _foreground()
+    if not hwnd:
+        return "No window is in front right now."
+    buffer = c.create_unicode_buffer(512)
+    _api(_user, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)(hwnd, buffer, len(buffer))
+    return f"Active window: {buffer.value or '(no title)'}"
+
+
+def _soon(ready, seconds=0.6):
+    """Wait briefly, because window changes finish a moment after the call returns."""
+    limit = time.monotonic() + seconds
+    while not ready():
+        if time.monotonic() > limit:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def _hung(hwnd):
+    return bool(_api(_user, "IsHungAppWindow", w.BOOL, w.HWND)(hwnd))
+
+
+def _show_window(hwnd, command):
+    _api(_user, "ShowWindow", w.BOOL, w.HWND, c.c_int)(hwnd, command)
+
+
+def _bring_to_front(hwnd):
+    """Windows 11 ignores SetForegroundWindow from a background app, so borrow the front window's input."""
+    set_front = _api(_user, "SetForegroundWindow", w.BOOL, w.HWND)
+    attach = _api(_user, "AttachThreadInput", w.BOOL, w.DWORD, w.DWORD, w.BOOL)
+    # This creates the thread's message queue, which AttachThreadInput requires.
+    _api(_user, "PeekMessageW", w.BOOL, c.POINTER(w.MSG), w.HWND, w.UINT, w.UINT, w.UINT)(c.byref(w.MSG()), None, 0, 0, 0)
+    current = _api(_kernel, "GetCurrentThreadId", w.DWORD)()
+    front = _foreground()
+    other = 0
+    if front and not _hung(front):
+        other = _api(_user, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.c_void_p)(front, None)
+    attached = other not in (0, current) and attach(current, other, True)
+    try:
+        _api(_user, "BringWindowToTop", w.BOOL, w.HWND)(hwnd)
+        set_front(hwnd)
+    finally:
+        if attached:
+            attach(current, other, False)
+    if _soon(lambda: _foreground() == hwnd, 0.2):
+        return
+    # An Alt key press makes Windows accept the request. Always release the key.
+    key = _api(_user, "keybd_event", None, w.BYTE, w.BYTE, w.DWORD, c.c_size_t)
+    key(0x12, 0, 0, 0)
+    try:
+        set_front(hwnd)
+    finally:
+        key(0x12, 0, 2, 0)
+
+
 def focus_window(title_substring):
-    matches = _match_windows(title_substring)
-    if len(matches) != 1:
-        return f"Found {len(matches)} matching windows. Use a unique title."
-    hwnd, title = matches[0]
+    hwnd, title = _one_window(title_substring)
+    if hwnd is None:
+        return title
+    if _hung(hwnd):
+        return f"{title} is not responding, so it was not focused."
     if _api(_user, "IsIconic", w.BOOL, w.HWND)(hwnd):
-        _api(_user, "ShowWindow", w.BOOL, w.HWND, c.c_int)(hwnd, 9)
-    if _api(_user, "SetForegroundWindow", w.BOOL, w.HWND)(hwnd):
+        _show_window(hwnd, 9)
+    if _foreground() != hwnd:
+        _bring_to_front(hwnd)
+    if _soon(lambda: _foreground() == hwnd):
         return f"Focused {title}."
-    return f"Windows refused to focus {title}."
+    return f"Windows refused to focus {title}. {get_active_window()}"
+
+
+def _state(name, hwnd):
+    return bool(_api(_user, name, w.BOOL, w.HWND)(hwnd))
+
+
+def _resize_window(title_substring, command, done, verb):
+    hwnd, title = _one_window(title_substring)
+    if hwnd is None:
+        return title
+    if _hung(hwnd):
+        return f"{title} is not responding, so Windows cannot {verb} it."
+    _show_window(hwnd, command)
+    if _soon(lambda: done(hwnd)):
+        return f"{verb.capitalize()}d {title}."
+    return f"Windows refused to {verb} {title}."
+
+
+def minimize_window(title_substring):
+    # Apps such as Everything and OBS can hide in the system tray instead of becoming a taskbar button.
+    return _resize_window(title_substring, 6, lambda hwnd: _state("IsIconic", hwnd) or not _state("IsWindowVisible", hwnd),
+                          "minimize")
+
+
+def maximize_window(title_substring):
+    return _resize_window(title_substring, 3, lambda hwnd: _state("IsZoomed", hwnd), "maximize")
 
 
 @contextmanager

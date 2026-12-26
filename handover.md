@@ -919,3 +919,173 @@ Real runs, not part of `--check-only`:
 ## Next step
 
 Owner live test with `launch_jarvis.bat`: switch to TURBO by voice and check the tray tick, open and close `jarvis_note.txt`, and say "Confirm. Anything you like." to a pending request. This passed. Bricks 11 to 13 are not started.
+
+---
+
+# Handover — Brick 11 Window Control, App Launcher, Web Search, Direct Voice Tools
+
+2026-12-26. Changed `brick9_daily.py` and `jarvis_win_tools.py`. Added `jarvis_launcher.py` and `jarvis_search.py`. `brick1_brain.py` through `brick8_workers.py` and `audio_devices.py` were not edited. No packages were installed. Not committed.
+
+**Partly replaced by the "Brick 11 polish pass" section below: web search now uses Claude and works, and "notepad" and "cmd" open the Windows apps.**
+
+## What changed
+
+- **Windows.** New `get_active_window` (Tier 1), `minimize_window` and `maximize_window` (`workspace_write`). `focus_window` now restores, attaches to the front window's input thread, falls back to an Alt key press, and checks the result. Several matches return the exact titles, and a full exact title wins. Hidden ghost windows, such as a suspended Settings app, are no longer listed.
+- **`launch_app`** (`workspace_write`) opens This PC, Recycle Bin, Settings and Task Manager directly, then Start Menu shortcuts, then built-in apps. It refuses unknown apps and shortcuts whose program is missing. Uninstallers are never matched.
+- Match order is exact name, whole word, then substring, with the shortest name first. Shortest alone would open Obsidian for "OBS".
+- `open_app` is no longer offered to Claude, because it said "Launched" without checking. `launch_app` replaces it.
+- **Direct voice tools.** Gemini Live calls 11 tools itself (`DIRECT_TOOLS` in `brick9_daily.py`). Every call goes through `registry.dispatch()` in a thread. `consult_brain` keeps multi-step, file, PowerShell, worker, PC stats and memory work.
+- Confirm goes back to whoever asked: `confirm_pending_action` for a direct tool, `consult_brain` if Claude asked, so Claude can finish the remaining steps.
+
+## Real Start Menu results on this PC
+
+| Said | Opens |
+|---|---|
+| OBS | OBS Studio (`C:\Program Files\obs-studio\bin\64bit\obs64.exe`) |
+| Everything | Everything (`C:\Program Files\Everything\Everything.exe`) |
+| Brave / Chrome | Brave / Google Chrome |
+| notepad | **Notepad++**, because a Start Menu match beats the built-in app |
+| cmd | **Git CMD**, for the same reason |
+
+Freefall, KiroCrew and Nod have broken shortcuts and are reported as not launched.
+
+## Web search is blocked
+
+- Model: `gemini-3.5-flash-lite`. It answered plain requests in about 1.1 seconds. `GEMINI_SEARCH_MODEL` in `.env` can override it. `gemini-2.5-flash` returns 404 for this account.
+- With Google Search on, all six current Flash models tested returned `429 RESOURCE_EXHAUSTED`. `models/gemini-4-live` also refused search with a quota error, while it works without search.
+- Google's pricing page lists Search grounding as not available on the free tier for Flash models. The API error does not say whether the cause here is the plan or a used-up quota.
+- A successful grounded search has never been seen on this key, so its speed and real source output are unproven. J.A.R.V.I.S. says the search failed and does not guess.
+
+## Verification
+
+```powershell
+.\.venv\Scripts\python.exe .\brick9_daily.py --check-only
+```
+
+Exit code 0 in 11 seconds:
+
+```
+[CHECK] Real window test: Focused the test window after minimizing it.
+[CHECK] Brick 11 window control, app launcher, direct voice tools, and web search passed.
+[CHECK] Tray refresh, open_path, close_window, and leading Confirm passed.
+[CHECK] Brick 10 brain loop, worker defaults, and speech queue passed.
+[CHECK] Brick 5A trash uses a temporary destination.
+[CHECK] Brick 9, Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A passed.
+```
+
+The three tracebacks in the output are the same expected bad-file and bad-exe tests as before. The check briefly shows a small test window.
+
+Real runs, not part of `--check-only`:
+
+- With another app in front, the old focus call was refused 2 of 2 times and the new one worked 1 of 1. When a test window was already in front, both worked every time. One earlier run had failed focus attempts after the test window's 40 second lifetime had probably run out. That was not confirmed.
+- This PC and Character Map were really launched and closed. OBS, Everything, Settings, Recycle Bin and Task Manager were resolved but not opened.
+- Live Gemini with typed text and stubbed actions chose the right tool on 18 of 18 requests, asked for Confirm in SAFE, and reported failures honestly. No microphone test was done.
+
+## Known limits
+
+- Store apps without a Start Menu shortcut file, such as WhatsApp, are not found by `launch_app`.
+- Windows on another virtual desktop are not listed.
+- Apps running as administrator can refuse window control. The tool then says so.
+
+## Next step
+
+Turn on billing for the Gemini API key, or check its limits at `https://aistudio.google.com/rate-limit`, then ask a live question. Owner live test with `launch_jarvis.bat`: focus, minimize and maximize Brave or Chrome, launch OBS and Everything, change volume, and try one action in SAFE with Confirm. Commit after that passes. Bricks 12 and 13 are not started.
+
+---
+
+# Handover — Brick 11 polish pass
+
+2026-12-26. Changed `jarvis_search.py`, `jarvis_launcher.py`, `jarvis_win_tools.py` and `brick9_daily.py`. `brick1_brain.py` through `brick8_workers.py` and `audio_devices.py` were not edited. No packages were installed. Not committed.
+
+## What changed
+
+- **Web search uses Claude.** `jarvis_search.py` calls Anthropic's `web_search_20250305` tool with at most 2 searches and the existing `ANTHROPIC_API_KEY`. The model is `claude-haiku-5-5`. `CLAUDE_SEARCH_MODEL` in `.env` can override it, but the model must accept the `effort` setting. `GEMINI_SEARCH_MODEL` is no longer read.
+- It returns a short answer plus up to 3 cited sources. If every search fails, Claude's reply is discarded, so an answer from memory is never passed on as a search result. Answers with no search or no citation say so.
+- **Built-in names first.** `notepad`, `cmd`, `calc`, `calculator`, `paint`, `mspaint` and `explorer` are matched exactly before Start Menu shortcuts. Notepad++ and Git CMD still open by their own names.
+- **Store apps.** If no shortcut matches, `launch_app` looks in the Windows app list (`Get-StartApps`) and opens the app through `shell:AppsFolder`. The list is read once per session.
+- **Minimize.** A window that hides in the tray now counts as minimized. A window that ignores the request is still reported as refused.
+- **Direct tools.** `list_windows` was added, so Gemini has 12.
+- **Repeat guard** (replaced, see "Repeat guard fix" below). `RepeatGuard` in `brick9_daily.py` skips a direct call identical to the latest one in the same turn, if that one is still running or ended less than 1 second ago. The repeat gets the first result plus a note that it ran once.
+- **Rules.** Gemini must use the same verb the tool returned.
+
+## Verification
+
+```powershell
+.\.venv\Scripts\python.exe .\brick9_daily.py --check-only
+```
+
+Exit code 0:
+
+```
+[CHECK] Real window test: Focused the test window after minimizing it.
+[CHECK] Brick 11 window control, app launcher, direct voice tools, repeat guard, and web search passed.
+[CHECK] Tray refresh, open_path, close_window, and leading Confirm passed.
+[CHECK] Brick 10 brain loop, worker defaults, and speech queue passed.
+[CHECK] Brick 5A trash uses a temporary destination.
+[CHECK] Brick 9, Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A passed.
+```
+
+The three tracebacks in the output are the same expected bad-file and bad-exe tests as before.
+
+Real runs, not part of `--check-only`:
+
+- Live search, "What is the latest stable version of Python and when was it released?": 4.12 seconds, then 4.06 seconds after the answer wording was tightened. Both answered 3.15.3, December 8, 2026, with one source. An earlier test request with a different question took 3.75 seconds.
+- "notepad" opened Windows Notepad, "cmd" opened Windows CMD, and "WhatsApp" opened WhatsApp. Notepad++ and Git CMD were resolved by name but not opened.
+- Reading the Store app list took 0.88 seconds the first time and no measurable time after that. It found 29 apps.
+
+## Known limits
+
+- Anthropic charges $10 per 1,000 searches plus tokens. One request can use 2 searches, so expect about 2 cents each.
+- Start Menu shortcuts beat Store apps, so "Media Player" opens VLC media player here.
+- A window hidden in the tray is not in `list_windows`. Use `launch_app` to bring the app back.
+- A Store app installed while J.A.R.V.I.S. is running is found after a restart.
+- The tray fix was tested on a throwaway window that hides itself, not on Everything or OBS.
+- The new Gemini rules and `list_windows` were not tested with live Gemini or a microphone.
+
+## Next step
+
+Owner live test with `launch_jarvis.bat`: ask a current question, open "notepad", "cmd" and WhatsApp, ask which windows are open, and minimize Everything and OBS. Commit after that passes. Bricks 12 and 13 are not started.
+
+---
+
+# Handover — Repeat guard fix
+
+2026-12-26. Changed `brick9_daily.py` only. No packages were installed. The owner's live test passed and the owner approved the commit of all Brick 11 work.
+
+## Cause, from the 22:36 to 22:39 live log
+
+- The call was already recorded before it ran. The leak came from the turn check. Gemini ended the turn right after its first call, which cleared the turn marker, so the repeat looked like a new turn.
+- One "Everything" launch also came more than 1 second after the first one ended.
+
+## What changed
+
+- For the 9 action tools (`ACTION_TOOLS`), an identical call counts as a repeat if it is in the same speech turn or within 3 seconds of the first one ending. A missing turn marker no longer matters.
+- `web_search`, `list_windows` and `get_active_window` keep the 1 second window.
+- The check and the record happen together under a lock before the tool runs. An overlapping repeat waits for the first result.
+- A repeat gets exactly the first result. The added "ran once" note is gone, and Gemini is told to reply only once. The log still shows `REPEAT SKIPPED`.
+- Two exceptions protect approvals. A Confirm or Cancel spoken in a new turn always counts while something is waiting. An old "please confirm" is not repeated once nothing is waiting.
+
+## Verification
+
+```powershell
+.\.venv\Scripts\python.exe .\brick9_daily.py --check-only
+```
+
+Exit code 0, with the new line:
+
+```
+[CHECK] Repeat guard: overlapping and back-to-back calls ran once and shared one result.
+```
+
+The same test fails when the old rule is put back.
+
+## Known limits
+
+- Only a repeat of the latest direct call is skipped. Minimize, focus, minimize still runs three times.
+- Asking for the same action again within 3 seconds, such as "volume up" twice, runs it once.
+- Gemini speaking the same reply twice was not reproduced or tested live. Each skipped call still needs an answer, so a second spoken reply is less likely but not ruled out.
+- **Everything still cannot be minimized.** It runs as administrator on this PC and J.A.R.V.I.S. does not, so Windows blocks it. The refusal message is correct. The tray change in the polish pass does not help here. Turning off "Run as administrator" in Everything's options should fix it. That was not tried.
+
+## Next step
+
+Brick 11 is done. Bricks 12 and 13 are not started.

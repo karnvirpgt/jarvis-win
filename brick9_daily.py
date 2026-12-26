@@ -1,6 +1,7 @@
 ﻿"""Brick 9 daily driver. The tool registry owns approval and execution."""
 
 import argparse
+import asyncio
 import contextvars
 from contextlib import redirect_stderr, redirect_stdout
 import io
@@ -19,23 +20,51 @@ import unicodedata
 
 import brick8_workers as legacy
 from brick8_workers import b4, b5, b5b, b6, b7
+import jarvis_launcher as launcher
+import jarvis_search as search
 import jarvis_win_tools as win
 
 ROOT = Path(__file__).resolve().parent
 MODES = {"SAFE": "Manual", "FLOW": "Smart Auto", "TURBO": "20m Bypass"}
 TURN = contextvars.ContextVar("speech_turn", default=(None, ""))
 PAUSE = {"trash_file", "move_or_rename", "run_powershell"}
-RULES = (
-    " Use consult_brain for Windows tools and execution modes. Say Confirm or Cancel only when "
-    "the tool result says PENDING_APPROVAL. Forward the user's actual confirmation on the next speech turn. "
+# Gemini calls these itself. Everything else goes through consult_brain (Claude).
+DIRECT_TOOLS = ("get_active_window", "list_windows", "focus_window", "minimize_window", "maximize_window", "close_window",
+                "launch_app", "open_path", "set_volume", "set_execution_mode", "confirm_pending_action", "web_search")
+# These change something, so a repeated call from Gemini is held back for longer than a repeated lookup.
+ACTION_TOOLS = {"launch_app", "open_path", "close_window", "focus_window", "minimize_window", "maximize_window",
+                "set_volume", "set_execution_mode", "confirm_pending_action"}
+ACTION_REPEAT_S, LOOKUP_REPEAT_S = 3.0, 1.0
+POLICY = (
+    " Say Confirm or Cancel only when the tool result says PENDING_APPROVAL. "
     "SAFE confirms Tier 2, FLOW runs workspace actions automatically and confirms trash, move and PowerShell, "
     "and TURBO runs Tier 2 automatically. Voice entry to TURBO always requires Confirm. "
     "Tier 3 stays blocked in every mode. Follow the tool result and never claim success prematurely. "
-    "Voice rule: when the user asks for a mode change or a PC action, call consult_brain first. Do not ask for Confirm yourself. "
-    "Every time the user says Confirm or Cancel, in any language, you MUST call consult_brain with "
-    "their exact words before you answer, even if you just asked or think it is already done. "
-    "NEVER say that a mode changed or a pending action succeeded unless a consult_brain result in this same turn says so. "
-    "Open files and folders with open_path and close windows with close_window. Do not use run_powershell for either."
+    "Launch apps with launch_app, open files and folders with open_path, and close windows with close_window. "
+    "Do not use run_powershell for any of these. "
+)
+RULES = POLICY + (
+    "Voice rule: these rules replace any earlier instruction to use consult_brain for apps, windows or Confirm. "
+    "For ONE simple action, call the direct tool yourself: " + ", ".join(DIRECT_TOOLS) + ". "
+    "Call web_search for news, prices, facts or anything current. Speak its answer and name a source, but never read a URL aloud. "
+    "If you do not know which window the user means, call get_active_window first. "
+    "Call list_windows to see which windows are open, including minimized ones. "
+    "If a tool lists several matching windows, pick the exact title the user meant or ask. "
+    "Call consult_brain for everything else: several steps in one request, reading, writing, editing, moving or deleting files, "
+    "PowerShell, coding workers, PC stats, memory, the clipboard, opening a website, and complex reasoning. "
+    "Call the tool first. Do not ask for Confirm yourself. "
+    "Every time the user says Confirm or Cancel, in any language, you MUST call a tool with their exact words before you answer, "
+    "even if you just asked or think it is already done. Use confirm_pending_action if your own direct tool returned PENDING_APPROVAL. "
+    "Use consult_brain if consult_brain asked for it, so Claude can finish the remaining steps. "
+    "NEVER say that a mode changed or an action succeeded unless a tool result in this same turn says so. "
+    "Describe the action with the same verb the tool returned. If it returned Minimized, say minimized, never maximized or closed. "
+    "If the result does not match what the user asked for, say what really happened. "
+    "Call each tool once per request. If the same result arrives twice, it is one action, so reply only once."
+)
+BRAIN_RULES = POLICY + (
+    "launch_app replaces open_app, which is no longer available. "
+    "When the request is the user's Confirm or Cancel, pass it to confirm_pending_action, then finish any remaining steps. "
+    "Use web_search for current facts."
 )
 
 
@@ -104,16 +133,22 @@ class ToolRegistry(dict):
         self.mode, self.timer, self.pending = "SAFE", None, None
         daily = (win.write_text_file, win.edit_file, win.search_files, win.clipboard_read,
                  win.clipboard_write, win.list_windows, win.focus_window, win.set_volume,
-                 win.open_path, win.close_window)
+                 win.open_path, win.close_window, win.get_active_window, win.minimize_window,
+                 win.maximize_window, launcher.launch_app, search.web_search)
         fields = ("path content", "path old_text new_text", "folder pattern text_query", "",
-                  "text", "", "title_substring", "action level", "path", "title_substring")
+                  "text", "", "title_substring", "action level", "path", "title_substring", "",
+                  "title_substring", "title_substring", "query", "query")
         descriptions = ("Write UTF-8 text atomically.", "Replace one exact unique match.",
                         "Search up to 40 files with an optional text query.", "Read clipboard text.",
-                        "Copy text to the clipboard.", "List visible titled windows.",
-                        "Focus one window by its title.", "Mute, unmute, up, down, or set 0–100.",
+                        "Copy text to the clipboard.", "List the titles of open windows, including minimized ones.",
+                        "Restore one window by its title and bring it to the front.", "Mute, unmute, up, down, or set 0–100.",
                         "Open an existing file or folder in its default app. Use this instead of PowerShell.",
-                        "Ask one window, found by its title, to close with all its tabs. Use this instead of PowerShell.")
-        auto = {"search_files", "clipboard_read", "list_windows"}
+                        "Ask one window, found by its title, to close with all its tabs. Use this instead of PowerShell.",
+                        "Tier 1. Title of the window in front of the user right now.",
+                        "Minimize one window by its title.", "Maximize one window by its title.",
+                        "Launch an installed app by name, for example OBS, Brave, Settings, or This PC.",
+                        "Tier 1. Search the live web. Returns a short answer and its sources. Opens no browser.")
+        auto = {"search_files", "clipboard_read", "list_windows", "get_active_window", "web_search"}
         for fn, params, desc in zip(daily, fields, descriptions):
             self.add(b5._t(fn.__name__, desc, *params.split()), fn,
                      "tier1" if fn.__name__ in auto else "workspace_write")
@@ -126,6 +161,8 @@ class ToolRegistry(dict):
                 schema["properties"][key] = {"type": "integer"}
         for schema in [*b5.TOOLS, *b7.MEM_TOOLS, *legacy.WORKER_TOOLS]:
             name = schema["name"]
+            if name == "open_app":
+                continue  # It says "Launched" without checking. launch_app replaces it.
             if name in PAUSE or name in {"start_coding_worker", "register_worker"}:
                 description = schema["description"].replace("Stage", "Request")
                 description = description.replace(" until confirm_pending_action", " under the active execution mode")
@@ -224,7 +261,7 @@ class ToolRegistry(dict):
                 # A different request replaces the old one. An identical repeat keeps its turn,
                 # so a re-request during the Confirm turn does not restart the wait.
                 if not self.pending or self.pending[:2] != (name, args):
-                    subject = next((args[key] for key in ("path", "mode", "title_substring") if key in args), "")
+                    subject = next((args[key] for key in ("path", "mode", "title_substring", "query") if key in args), "")
                     summary = b5._summary(name, args) if name in PAUSE else f"{name} {subject}".strip()
                     self.pending = name, args, TURN.get()[0], win.redact(summary)
                 return b5._pending_text(self.pending[3])
@@ -329,6 +366,113 @@ class Brain(b5.Brain):
         return history[next((i for i in starts if len(history) - i <= cls.HISTORY), starts[-1]):]
 
 
+def voice_tool(registry):
+    """What Gemini Live may call: consult_brain, plus the direct tools with the registry's own schemas."""
+    declare = b5.types.FunctionDeclaration
+    brain = declare(
+        name="consult_brain", description="Ask Claude for multi-step work, files, PowerShell, coding workers, PC stats, "
+                                          "memory, and complex reasoning. Also pass on Confirm or Cancel when Claude asked for it.",
+        parameters_json_schema={"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]},
+    )
+    schemas = [registry[name]["schema"] for name in DIRECT_TOOLS]
+    return b5.types.Tool(function_declarations=[brain, *(
+        declare(name=schema["name"], description=schema["description"], parameters_json_schema=schema["input_schema"])
+        for schema in schemas)])
+
+
+class RepeatGuard:
+    """Runs direct tools. Gemini sometimes fires the same call again, so a repeat gets the first result.
+
+    An action repeats if it comes in the same speech turn or within ACTION_REPEAT_S of the first one ending.
+    The turn alone is not enough: Gemini can end the turn right after its first call, and then TURN holds None.
+    Only a repeat of the latest call counts: minimize, focus, minimize is three real actions.
+    """
+
+    def __init__(self):
+        self.lock, self.last = threading.Lock(), None
+
+    async def run(self, registry, name, args):
+        key, turn = (b5.HOST.generation, name, json.dumps(args, sort_keys=True, default=str)), TURN.get()[0]
+        # The call is recorded before it runs, so an overlapping repeat finds it and waits for its result.
+        with self.lock:
+            entry = self.last
+            repeat = entry is not None and entry.key == key and self._is_repeat(registry, name, turn, entry)
+            if not repeat:
+                entry = self.last = SimpleNamespace(key=key, turn=turn, ended=0.0)
+                entry.job = asyncio.create_task(self._timed(registry, name, args, entry))
+        if repeat:
+            registry.logger.write(f"REPEAT SKIPPED {name}", arguments=args)
+        # Shielded, so the result is still kept if the first caller is cancelled.
+        return await asyncio.shield(entry.job)
+
+    @staticmethod
+    def _is_repeat(registry, name, turn, entry):
+        if not entry.job.done():
+            return True
+        if entry.job.cancelled():
+            return False
+        # An old "please confirm" is wrong once nothing is waiting any more.
+        if entry.job.result().startswith("PENDING_APPROVAL") and not registry.pending:
+            return False
+        # The user spoke again while something is waiting, so this Confirm or Cancel is a real answer.
+        if name == "confirm_pending_action" and registry.pending and turn not in (None, entry.turn):
+            return False
+        age = time.monotonic() - entry.ended
+        if name in ACTION_TOOLS:
+            return age < ACTION_REPEAT_S or (turn is not None and turn is entry.turn)
+        return age < LOOKUP_REPEAT_S
+
+    @staticmethod
+    async def _timed(registry, name, args, entry):
+        try:
+            return await asyncio.to_thread(registry.dispatch, name, args)
+        finally:
+            entry.ended = time.monotonic()
+
+
+GUARD = RepeatGuard()
+
+
+async def handle_tools(session, calls, brain, cancelled):
+    """Brick 5A's handler plus the direct tools. Each call runs in a thread, so audio keeps flowing."""
+    task, generation, responses = asyncio.current_task(), b5.HOST.generation, []
+    with b5.HOST.lock:
+        b5.HOST.tasks.add(task)
+    try:
+        for call in calls:
+            name, args = call.name or "", call.args or {}
+            if call.will_continue or (call.id and call.id in cancelled):
+                continue
+            if b5.HOST.generation != generation:
+                responses.append(b5._killed_response(call))
+                continue
+            try:
+                if name == "consult_brain":
+                    result = await asyncio.to_thread(brain.ask, str(args.get("request", "")))
+                elif name in DIRECT_TOOLS:
+                    result = await GUARD.run(brain.registry, name, args)
+                    print(f"[DIRECT {name}] {win.redact(result)[:180]}")
+                else:
+                    result = f"Unknown tool: {win.redact(name)}. Use consult_brain."
+            except asyncio.CancelledError:
+                responses.append(b5._killed_response(call))
+                while task.cancelling():
+                    task.uncancel()
+                await b5._send_tools(session, responses)
+                return
+            except Exception:
+                traceback.print_exc()
+                result = f"{name} failed. The raw traceback is printed above."
+            if b5.HOST.generation != generation or (call.id and call.id in cancelled):
+                responses.append(b5._killed_response(call))
+                continue
+            responses.append(b5.types.FunctionResponse(id=call.id, name=name, response={"result": result}))
+        await b5._send_tools(session, responses)
+    finally:
+        with b5.HOST.lock:
+            b5.HOST.tasks.discard(task)
+
+
 def menu(state, registry):
     items = list(legacy._menu(state).items)
     item = b5b.pystray.MenuItem
@@ -361,13 +505,10 @@ def boot(config, registry):
     # Single integration point for the globals consumed by the legacy runtime.
     b5.dispatch = registry.dispatch
     b5.TOOLS = [entry["schema"] for entry in registry.values()]
-    legacy.STATIC_BLOCK = {**legacy.STATIC_BLOCK, "text": RULES + " These execution rules override earlier tier descriptions. " + legacy.STATIC_BLOCK["text"]}
-    voice_tool = b5.types.Tool(function_declarations=[b5.types.FunctionDeclaration(
-        name="consult_brain", description="Use Claude for Windows tools. Follow any confirmation request. "
-                                         "Always call this when the user says Confirm or Cancel.",
-        parameters_json_schema={"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]},
-    )])
-    b4.PERSONA, b4.VOICE_TOOL, b5.recv = legacy.PERSONA + RULES, voice_tool, win.receiver(TURN)
+    legacy.STATIC_BLOCK = {**legacy.STATIC_BLOCK, "text": BRAIN_RULES + " These execution rules override earlier tier descriptions. " + legacy.STATIC_BLOCK["text"]}
+    search.configure(config)
+    b4.PERSONA, b4.VOICE_TOOL, b5.recv = legacy.PERSONA + RULES, voice_tool(registry), win.receiver(TURN)
+    b5.handle_tools = handle_tools
 
     def mark(live_status, name):
         b5.HOST.status = live_status
@@ -592,6 +733,354 @@ def _check_open_and_close(registry, folder):
         registry.set_mode("SAFE", source="check")
 
 
+def _check_window_control(registry):
+    """Drive one small throwaway window through the real tools. No other window is changed."""
+    c, w, user = win.c, win.w, win._user
+    title = f"JARVIS self-check {time.monotonic_ns()}"
+    ready, stop, handles = threading.Event(), threading.Event(), []
+    saved_show = win._show_window
+
+    def pump():
+        create = win._api(user, "CreateWindowExW", w.HWND, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_int, c.c_int,
+                          c.c_int, c.c_int, w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID)
+        peek = win._api(user, "PeekMessageW", w.BOOL, c.POINTER(w.MSG), w.HWND, w.UINT, w.UINT, w.UINT)
+        send = win._api(user, "DispatchMessageW", c.c_ssize_t, c.POINTER(w.MSG))
+        # 0x10CF0000 is a normal visible window with minimize and maximize buttons.
+        hwnd = create(0, "STATIC", title, 0x10CF0000, 80, 80, 320, 160, None, None, None, None)
+        handles.append(hwnd)
+        ready.set()
+        message = w.MSG()
+        while hwnd and not stop.is_set():
+            while peek(c.byref(message), None, 0, 0, 1):
+                send(c.byref(message))
+            time.sleep(0.005)
+        if hwnd:
+            win._api(user, "DestroyWindow", w.BOOL, w.HWND)(hwnd)
+
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    dispatch, target = registry.dispatch, {"title_substring": title}
+    saved = win._windows
+    try:
+        assert ready.wait(5) and handles[0]
+        minimized = win._api(user, "IsIconic", w.BOOL, w.HWND)
+        assert dispatch("get_active_window", {}).startswith(("Active window: ", "No window is in front"))
+        registry.set_mode("SAFE", source="check")
+        for name in ("focus_window", "minimize_window", "maximize_window"):
+            assert dispatch(name, target).startswith(f"PENDING_APPROVAL: {name} {title}"), name
+        assert not minimized(handles[0])
+        registry.set_mode("FLOW", source="check")
+        assert dispatch("minimize_window", target) == f"Minimized {title}." and minimized(handles[0])
+        # Windows may still refuse, for example on a locked PC. The answer must match what really happened.
+        focused = dispatch("focus_window", target)
+        assert not minimized(handles[0]) and focused.startswith((f"Focused {title}", f"Windows refused to focus {title}")), focused
+        if focused.startswith("Focused"):
+            assert dispatch("get_active_window", {}) == f"Active window: {title}"
+        assert dispatch("maximize_window", target) == f"Maximized {title}."
+        assert title in dispatch("list_windows", {})
+        # Hide the real window the way a tray app does. It is never iconic, but it did leave the screen.
+        win._show_window = lambda hwnd, _command: saved_show(hwnd, 0)
+        assert dispatch("minimize_window", target) == f"Minimized {title}." and not minimized(handles[0])
+        saved_show(handles[0], 5)
+        # A window that ignores the request must still be reported as refused.
+        win._show_window = lambda _hwnd, _command: None
+        assert dispatch("minimize_window", target) == f"Windows refused to minimize {title}."
+        win._show_window = saved_show
+        print(f"[CHECK] Real window test: {focused.split(title)[0].strip()} the test window after minimizing it.")
+
+        win._windows = lambda: [(8, "a - Chrome"), (9, "b - Chrome"), (10, "Chrome")]
+        for name in ("focus_window", "minimize_window", "maximize_window"):
+            answer = dispatch(name, {"title_substring": "- chrome"})
+            assert answer.startswith("Found 2") and answer.endswith("a - Chrome\nb - Chrome"), answer
+            assert dispatch(name, {"title_substring": "missing"}).startswith("Found 0")
+        assert win._one_window("chrome") == (10, "Chrome")
+    finally:
+        win._windows, win._show_window = saved, saved_show
+        stop.set()
+        thread.join(timeout=3)
+        registry.set_mode("SAFE", source="check")
+
+
+def _check_launcher(registry, folder):
+    """Use real .lnk files in a temporary Start Menu, and record launches instead of starting apps."""
+    c, w = win.c, win.w
+    start_menu, app = folder / "Start Menu", folder / "app.exe"
+    (start_menu / "Sub").mkdir(parents=True)
+    app.write_bytes(b"")
+
+    def link(name, target):
+        with launcher.shell_link() as (shell, file):
+            win._hr(win._com(shell, 20, c.c_long, w.LPCWSTR)(shell, str(target)))
+            win._hr(win._com(file, 6, c.c_long, w.LPCWSTR, w.BOOL)(file, str(start_menu / f"{name}.lnk"), True))
+
+    for name in ("Obsidian", "OBS Studio", "Sub/Uninstall OBS", "Google Chrome", "Chrome Remote Desktop", "Everything",
+                 "Notepad++", "Git CMD"):
+        link(name, app)
+    link("Old App", folder / "gone.exe")
+    (start_menu / "Docs.url").write_text("[InternetShortcut]\nURL=https://example.com\n", encoding="utf-8")
+    opened, dispatch = [], registry.dispatch
+    saved = win.os.startfile, launcher.start_menus, launcher.store_apps
+    win.os.startfile = lambda *call: opened.append(tuple(str(part) for part in call))
+    launcher.start_menus = lambda: [start_menu, folder / "no such menu"]
+    launcher.store_apps = lambda: {"WhatsApp": "Test.WhatsApp_1!App", "Everything Store": "Test.Everything_1!App"}
+    try:
+        registry.set_mode("SAFE", source="check")
+        assert dispatch("launch_app", {"query": "OBS"}).startswith("PENDING_APPROVAL: launch_app OBS") and not opened
+        registry.set_mode("FLOW", source="check")
+        for spoken, name in (("OBS", "OBS Studio"), ("chrome", "Google Chrome"), ("everything.", "Everything"),
+                             ("obsid", "Obsidian"), ("docs", "Docs"), ("Notepad++", "Notepad++"), ("git cmd", "Git CMD")):
+            assert dispatch("launch_app", {"query": spoken}) == f"Launched {name}.", spoken
+            assert Path(opened[-1][0]).stem == name
+        for spoken, part in (("This PC", "shell:MyComputerFolder"), ("my computer", "shell:MyComputerFolder"),
+                             ("Recycle Bin", "shell:RecycleBinFolder"), ("settings", "ms-settings:"),
+                             ("task manager", "taskmgr.exe"), ("notepad", "notepad.exe"), ("cmd", "cmd.exe"),
+                             ("calculator", "calc.exe"), ("explorer", "explorer.exe"),
+                             ("WhatsApp", r"explorer.exe open shell:AppsFolder\Test.WhatsApp_1!App")):
+            assert dispatch("launch_app", {"query": spoken}).startswith("Launched"), spoken
+            assert part in " ".join(opened[-1]), spoken
+        count = len(opened)
+        answer = dispatch("launch_app", {"query": "chrome browser"})
+        assert answer.startswith("App not found") and "Google Chrome" in answer
+        for spoken, answer in (("zzqq", "App not found"), ("uninstall obs", "App not found"), ("  ", "Say which app"),
+                               ("old app", "Not launched")):
+            assert dispatch("launch_app", {"query": spoken}).startswith(answer), spoken
+        assert len(opened) == count
+        # Ask Windows once for the real Store list. Every entry needs an ID that AppsFolder can open.
+        real = saved[2]()
+        assert real and all("!" in app_id for app_id in real.values()) and saved[2]() is real
+    finally:
+        win.os.startfile, launcher.start_menus, launcher.store_apps = saved
+        registry.set_mode("SAFE", source="check")
+
+
+def _check_direct_tools(registry, folder):
+    """Send Gemini-style calls through the real handler with a stand-in session. No network call is made."""
+    declared = {item.name: item for item in voice_tool(registry).function_declarations}
+    assert set(declared) == {"consult_brain", *DIRECT_TOOLS}
+    for name in DIRECT_TOOLS:
+        assert declared[name].parameters_json_schema is registry[name]["schema"]["input_schema"]
+        assert name in RULES
+    assert "list_windows" in DIRECT_TOOLS and "same verb the tool returned" in RULES
+    assert {"handle_tools", "voice_tool", "configure"} <= set(boot.__code__.co_names)
+
+    sent, threads = [], []
+
+    async def send_tool_response(function_responses):
+        sent.extend(function_responses)
+
+    session = SimpleNamespace(send_tool_response=send_tool_response)
+    brain = SimpleNamespace(registry=registry, ask=lambda request: f"brain heard {request}")
+
+    def call(name, turn=None, **args):
+        """One Gemini tool call. turn is the (speech turn, words) pair that the receiver would set."""
+        del sent[:]
+        token = TURN.set(turn or (None, ""))
+        try:
+            with redirect_stdout(io.StringIO()):
+                asyncio.run(handle_tools(session, [b5.types.FunctionCall(id="1", name=name, args=args)], brain, set()))
+        finally:
+            TURN.reset(token)
+        assert [(item.id, item.name) for item in sent] == [("1", name)]
+        return sent[0].response["result"]
+
+    entry, saved_search = registry["set_volume"], registry["web_search"]["handler"]
+    saved_volume, volumes = entry["handler"], []
+
+    def set_volume(**args):
+        threads.append(threading.current_thread())
+        volumes.append(args)
+        return "Volume changed."
+
+    entry["handler"] = set_volume
+    registry["web_search"]["handler"] = lambda query: f"searched {query}"
+    note = folder / "direct.bat"
+    note.write_text("x", encoding="utf-8")
+    try:
+        assert call("consult_brain", request="hi") == "brain heard hi"
+        for name in ("run_powershell", "trash_file", "write_text_file", "nonsense"):
+            assert call(name, command="Get-Date").startswith("Unknown tool")
+        for mode in MODES:
+            registry.set_mode(mode, source="check")
+            for path in (folder / ".env", r"C:\Windows\notepad.exe", r"C:\Program Files"):
+                assert call("open_path", path=str(path)).startswith("BLOCKED_TIER_3"), (mode, path)
+            assert call("web_search", query="news") == "searched news"
+        registry.set_mode("SAFE", source="check")
+        first, second = object(), object()
+        assert call("set_volume", (first, "volume 30"), action="set", level=30).startswith("PENDING_APPROVAL") and not volumes
+        assert call("confirm_pending_action", (first, "volume 30"), decision="confirm").startswith("PENDING_APPROVAL")
+        assert call("confirm_pending_action", (second, "ਕਨਫਰਮ"), decision="ਕਨਫਰਮ") == "Volume changed."
+        assert volumes == [{"action": "set", "level": 30}] and threads[0] is not threading.main_thread()
+        assert call("set_volume", (first, "mute"), action="mute").startswith("PENDING_APPROVAL")
+        assert call("confirm_pending_action", (second, "nahi"), decision="cancel").startswith("Cancelled")
+        assert call("set_execution_mode", (first, "turbo"), mode="TURBO").startswith("PENDING_APPROVAL") and registry.mode == "SAFE"
+        assert call("set_execution_mode", (first, "flow"), mode="flow") == "Mode is FLOW."
+        assert call("set_volume", action="mute") == "Volume changed." and len(volumes) == 2
+        assert call("open_path", path=str(note)).startswith("PENDING_APPROVAL")
+        registry.set_mode("TURBO", source="check")
+        assert call("set_volume", action="unmute") == "Volume changed." and registry.pending is None
+        assert '"event": "TOOL set_volume"' in registry.logger.path("jsonl").read_text(encoding="utf-8")
+
+        # The event loop must keep ticking while a slow tool runs, because it also carries the audio.
+        entry["handler"] = lambda **args: time.sleep(0.4) or "slow"
+
+        async def ticks():
+            job = asyncio.create_task(handle_tools(
+                session, [b5.types.FunctionCall(id="1", name="set_volume", args={"action": "up"})], brain, set()))
+            count = 0
+            while not job.done():
+                await asyncio.sleep(0.01)
+                count += 1
+            return count
+
+        with redirect_stdout(io.StringIO()):
+            assert asyncio.run(ticks()) > 5
+
+        # A repeat runs once and gets the same result, inside one message or as overlapping messages.
+        def slow_volume(**args):
+            volumes.append(args)
+            time.sleep(0.1)
+            return f"Volume changed, run {len(volumes)}."
+
+        def burst(*messages, turn=None, name="set_volume", age=0.0, fresh=False):
+            """Send messages at the same time, as if age seconds had passed. Returns every result."""
+            async def send():
+                await asyncio.gather(*(handle_tools(session, [
+                    b5.types.FunctionCall(id=str(i), name=name, args=args) for i, args in enumerate(message)
+                ], brain, set()) for message in messages))
+
+            if fresh:
+                GUARD.last = None
+                del volumes[:]
+            elif GUARD.last:
+                GUARD.last.ended -= age
+            del sent[:]
+            token = TURN.set((turn, "confirm"))
+            try:
+                with redirect_stdout(io.StringIO()):
+                    asyncio.run(send())
+            finally:
+                TURN.reset(token)
+            assert len(sent) == sum(map(len, messages))
+            return [item.response["result"] for item in sent]
+
+        entry["handler"] = slow_volume
+        assert ACTION_TOOLS < set(DIRECT_TOOLS)
+        registry.set_mode("FLOW", source="check")
+        up, down, turn, later = {"action": "up"}, {"action": "down"}, object(), object()
+        ran_once = ["Volume changed, run 1."]
+        assert burst([up], [up], turn=turn, fresh=True) == ran_once * 2 and len(volumes) == 1, "overlapping messages"
+        assert burst([up, up], turn=turn, fresh=True) == ran_once * 2 and len(volumes) == 1, "one message"
+        # The live leak: Gemini ended the turn after its first call, so the repeats arrived with no turn.
+        assert burst([up], turn=turn, fresh=True) == burst([up]) == burst([up], age=2) == ran_once and len(volumes) == 1
+        assert burst([up], age=1.1) == ["Volume changed, run 2."], "after 3 seconds it is a new request"
+        assert burst([up], turn=turn, fresh=True) == burst([up], turn=turn, age=60) == ran_once, "same turn, any age"
+        assert burst([up], turn=later) == ["Volume changed, run 2."], "a new turn after 3 seconds"
+        burst([up, down, up], turn=turn, fresh=True)
+        assert volumes == [up, down, up]
+        # Lookups keep the short window, even in the same turn.
+        looked, saved_list = [], registry["list_windows"]["handler"]
+        registry["list_windows"]["handler"] = lambda: looked.append(1) or "windows"
+        try:
+            burst([{}], [{}], turn=turn, name="list_windows", fresh=True)
+            assert len(looked) == 1
+            burst([{}], turn=turn, name="list_windows", age=1.1)
+            assert len(looked) == 2
+        finally:
+            registry["list_windows"]["handler"] = saved_list
+
+        # A second Confirm gets the first result, not "No pending action."
+        registry.set_mode("SAFE", source="check")
+        yes, confirm = {"decision": "Confirm"}, "confirm_pending_action"
+        assert burst([up], turn=turn, fresh=True)[0].startswith("PENDING_APPROVAL")
+        # Gemini confirms too early by itself. That must not swallow the user's own Confirm a moment later.
+        assert burst([yes], turn=turn, name=confirm)[0].startswith("PENDING_APPROVAL") and not volumes
+        assert burst([yes], turn=later, name=confirm) == ran_once
+        assert burst([yes], name=confirm, age=0.3) == ran_once and len(volumes) == 1
+        # Changing the mode drops the waiting request, so the old "please confirm" must not be repeated.
+        assert burst([down], turn=turn, fresh=True)[0].startswith("PENDING_APPROVAL")
+        registry.set_mode("FLOW", source="check")
+        assert burst([down]) == ran_once
+    finally:
+        entry["handler"], registry["web_search"]["handler"] = saved_volume, saved_search
+        GUARD.last = None
+        registry.set_mode("SAFE", source="check")
+
+
+def _check_web_search(registry):
+    """Check the schema and the answer format from scripted responses. No network call is made."""
+    entry = registry["web_search"]
+    assert entry["handler"] is search.web_search and entry["policy_group"] == "tier1"
+    assert entry["schema"]["input_schema"]["required"] == ["query"] and "open_app" not in registry
+
+    def text(words, *sites):
+        cites = [SimpleNamespace(type="web_search_result_location", title=site, url=f"https://{site}/x") for site in sites]
+        return SimpleNamespace(type="text", text=words, citations=cites or None)
+
+    def found(content):
+        return SimpleNamespace(type="web_search_tool_result", content=content)
+
+    def response(*content, stop="end_turn"):
+        return SimpleNamespace(stop_reason=stop, content=list(content))
+
+    broken = found(SimpleNamespace(error_code="too_many_requests"))
+    reply = response(text("Let me look."), found([]), text("A fact. " * 100, "a.com", "a.com"), text("A fact. " * 100, "b.com", "c.com", "d.com"))
+    summary, _, sources = search.summarize(reply).partition("\nSources:\n")
+    assert len(summary) <= search.SUMMARY_LIMIT and summary.startswith("A fact.") and summary.endswith("fact.")
+    assert sources.splitlines() == [f"{site}: https://{site}/x" for site in ("a.com", "b.com", "c.com")]
+    assert "did not search the web" in search.summarize(response(text("Old news.")))
+    assert "none cited" in search.summarize(response(found([]), text("Maybe.")))
+    assert search.summarize(response(found([]))) == "The web search returned no answer."
+    # A failed search must not pass on what Claude says from memory.
+    answer = search.summarize(response(broken, text("I think it is 5.")))
+    assert answer.startswith("web_search failed: the search tool returned too_many_requests") and "5" not in answer
+    assert search.summarize(response(broken, found([]), text("Yes.", "a.com"))).startswith("Yes.")
+    assert "stopped early (max_tokens)" in search.summarize(response(found([]), text("Half"), stop="max_tokens"))
+
+    sent, outcome = [], []
+
+    class Client:
+        def __init__(self, **options):
+            self.messages = SimpleNamespace(create=self.create)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def create(self, **request):
+            sent.append(request)
+            if isinstance(outcome[0], Exception):
+                raise outcome[0]
+            return outcome[0]
+
+    sdk = search.anthropic
+    call = SimpleNamespace(method="POST", url="https://check.invalid", headers={})
+    refused = sdk.RateLimitError("slow down", response=SimpleNamespace(request=call, status_code=429, headers={}),
+                                 body={"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}})
+    saved = sdk.Anthropic, dict(search._settings)
+    sdk.Anthropic = Client
+    try:
+        search.configure({})
+        assert "ANTHROPIC_API_KEY is missing" in registry.dispatch("web_search", {"query": "x"}) and not sent
+        search.configure({"ANTHROPIC_API_KEY": "check", "CLAUDE_SEARCH_MODEL": "other"})
+        assert search._settings["model"] == "other"
+        search.configure({"ANTHROPIC_API_KEY": "check"})
+        outcome[:] = [reply]
+        assert registry.dispatch("web_search", {"query": "x sk-ant-secret123"}).startswith("A fact.")
+        assert sent[0]["model"] == search.DEFAULT_MODEL and sent[0]["messages"][0]["content"] == "x [REDACTED]"
+        assert sent[0]["tools"] == [{"type": "web_search_20250305", "name": "web_search", "max_uses": 2}]
+        for error, words in ((refused, "Claude returned 429 rate_limit_error"), (sdk.APITimeoutError(request=call), "no answer within"),
+                             (sdk.APIConnectionError(request=call), "could not reach Claude")):
+            outcome[:] = [error]
+            with redirect_stderr(io.StringIO()) as raw:
+                answer = registry.dispatch("web_search", {"query": "x"})
+            assert answer.startswith("web_search failed: ") and words in answer and "Traceback" in raw.getvalue(), answer
+    finally:
+        sdk.Anthropic = saved[0]
+        search._settings.update(saved[1])
+
+
 def _check_tray_refresh(registry):
     """Run the real watcher with a stand-in icon and change the mode as voice does."""
     refreshed, state = [], b6._state(True)
@@ -717,7 +1206,13 @@ def _self_check():
         _check_speech()
         _check_open_and_close(registry, workspace)
         _check_tray_refresh(registry)
-        assert "MUST call consult_brain" in RULES and "NEVER say that a mode changed" in RULES
+        _check_window_control(registry)
+        _check_launcher(registry, workspace)
+        _check_direct_tools(registry, workspace)
+        _check_web_search(registry)
+        assert "MUST call a tool" in RULES and "NEVER say that a mode changed" in RULES
+        print("[CHECK] Repeat guard: overlapping and back-to-back calls ran once and shared one result.")
+        print("[CHECK] Brick 11 window control, app launcher, direct voice tools, and web search passed.")
         print("[CHECK] Tray refresh, open_path, close_window, and leading Confirm passed.")
         print("[CHECK] Brick 10 brain loop, worker defaults, and speech queue passed.")
 
