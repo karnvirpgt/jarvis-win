@@ -772,3 +772,57 @@ Exit code 0. The check ends with `[CHECK] Brick 8, Brick 7, Brick 6, Brick 5B, a
 ## Next step
 
 Launch with `launch_jarvis.bat`. While J.A.R.V.I.S. is on the call, change Microphone and Speaker from the tray and confirm the call stays up. Review `git status` and commit when you are ready.
+
+---
+
+# Handover — Brick 9 Daily Driver
+
+`launch_jarvis.bat` now starts `brick9_daily.py` from the folder containing the launcher. It forwards command-line flags. `brick9_daily.py` keeps the tool schemas, handlers, and approval policy in one registry. `jarvis_win_tools.py` holds the Windows tools, session logging, and compatibility adapters. The previous Brick files and installed packages are unchanged.
+
+- Every launch starts in SAFE. FLOW runs routine workspace changes immediately and still confirms trash, move, and PowerShell. TURBO speaks a local heads-up before each automatic Tier 2 action, lasts 20 minutes by default, and accepts 1 to 30 minutes by voice. Voice entry to TURBO requires a separate spoken Confirm. Tray mode switches apply in one click. Double-Esc clears pending actions and returns TURBO to SAFE.
+- The protected path and command checks run before execution in every mode. PowerShell accepts a limited set of literal inspection commands so arbitrary scripts and command chains cannot bypass the path checks. Coding workers still use Brick 8's adapters and their own sandbox settings. Shell and script hosts and shell metacharacters in batch worker arguments are refused.
+- Session transcripts, brain requests, tools, mode changes, worker completion, kill events and errors go to UTF-8 `logs/session_YYYY-MM-DD.log` and `logs/session_YYYY-MM-DD.jsonl`. The logger redacts recognized secret patterns before writing. Tool arguments and results are limited to 1,000 characters each in the logs. The tray opens today's human-readable log.
+- Volume controls the default Windows playback endpoint using Core Audio. File tools write atomically, clipboard tools use Win32 Unicode text, and window focus reports when Windows declines the request.
+
+## Verification
+
+```powershell
+.\.venv\Scripts\python.exe .\brick9_daily.py --check-only
+```
+
+Exit code 0. The command printed `[CHECK] Brick 9, Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A passed.` The expected malformed worker JSON and invalid executable tracebacks were from the inherited checks. Windows sandbox permissions initially denied access to the temporary folders. The passing run used approved execution outside the sandbox and isolated temporary files. Brick 5A's trash check used a temporary destination to keep the real Recycle Bin untouched. The standalone Brick 8 command hit the sandbox's temporary-directory restriction. The passing Brick 9 run invoked Brick 8's complete check directly. A read-only Core Audio probe opened the default playback endpoint and read its scalar level successfully.
+
+The local checks covered secret redaction, the real TURBO timer, Double-Esc, mode approval rules, protected paths, file writes and edits, search filtering, native window enumeration, and retention of the existing tray items. The TURBO check recorded the announcement request without playing it.
+
+## Owner test before commit
+
+Launch with `launch_jarvis.bat`. Verify a SAFE file write with a separate spoken Confirm, a FLOW edit, voice and tray switches into TURBO, its audible heads-up, and Double-Esc returning it to SAFE. Try opening today's log, focusing a window, using the clipboard, and changing volume. Check a real Gemini session and Claude-backed worker completion. Review `git status` and commit after the live test passes.
+
+---
+
+# Handover — Brick 9 live-audit fixes
+
+2026-12-26. Changed `brick9_daily.py` and `jarvis_win_tools.py`. `brick1_brain.py` through `brick8_workers.py` were not edited. The owner asked to commit and push. No live test result is recorded yet.
+
+## What changed
+
+- Confirm and Cancel work in English, Hinglish, Punjabi (Gurmukhi), and Hindi (Devanagari). Any refusal word wins over a yes word. A yes word with unrelated words does not confirm. Same-turn approval is still refused.
+- A different Tier 2 request replaces the waiting one. An identical repeat keeps the original.
+- `run_powershell` no longer uses the 7-command whitelist. It is now a blocklist (destructive commands, protected paths, secret files). A blocklist matches text, so disguised commands (wildcards such as `C:\Win*`, built-up strings, encoded commands) can get through. FLOW and SAFE still ask first. TURBO runs them after the spoken heads-up.
+- `write_text_file` creates missing parent folders.
+- `[YOU]` and `[JARVIS]` print in the console again, redacted.
+- Deleted the stray `numbers_1_to_50.txt`.
+
+## Verification
+
+```powershell
+.\.venv\Scripts\python.exe .\brick9_daily.py --check-only
+```
+
+Exit code 0. The command ended with `[CHECK] Brick 9, Brick 8, Brick 7, Brick 6, Brick 5B, and Brick 5A passed.` The JSON and `WinError 216` tracebacks are the expected bad-file and bad-exe tests.
+
+An earlier run exited 1 at `brick8_workers.py` line 909, because a real `claude.exe` on the registry PATH beat the test's temporary `claude.cmd`. `check_legacy()` in `jarvis_win_tools.py` now puts the process PATH ahead of the registry PATH while Brick 8's check runs, then restores `_live_path`. Returning only the process PATH was tried first in a scratch script and failed at line 900, which requires registry entries. Normal launches are unchanged, and `brick8_workers.py` was not edited. Running `brick8_workers.py --check-only` by itself still hits the line 909 failure on this PC.
+
+## Next step
+
+Launch with `launch_jarvis.bat` and live-test: a SAFE file write confirmed by saying ਕਨਫਰਮ, a cancel in Hindi, a write into a new folder, `Stop-Process -Name notepad` asking first, and console transcripts. Commit after that passes.
